@@ -46,6 +46,22 @@ export function gathered(pc, timeout = 4000) {
   });
 }
 
+// gatheredAgain - то же после перезапуска ICE: сразу после setLocalDescription
+// состояние еще «complete» от прошлого сбора, ждем, пока новый начнется и кончится.
+function gatheredAgain(pc, timeout = 3000) {
+  return new Promise((resolve) => {
+    let started = pc.iceGatheringState !== "complete";
+    const end = () => { pc.removeEventListener("icegatheringstatechange", on); resolve(); };
+    const on = () => {
+      if (pc.iceGatheringState !== "complete") started = true;
+      else if (started) end();
+    };
+    pc.addEventListener("icegatheringstatechange", on);
+    setTimeout(() => { if (!started) end(); }, 500); // новый сбор так и не начался
+    setTimeout(end, timeout);
+  });
+}
+
 // screenBitrates: с чего стартует оценка канала для трансляции. Без этого
 // WebRTC начинает с ~300 кбит/с и несколько секунд (а то и минуту) режет
 // кадры, пока разгонится.
@@ -95,8 +111,54 @@ export function tuneSDP(sdp, voiceKbps) {
   }).join("");
 }
 
+// ---------- перезапуск ICE ----------
+// Связь рвется на ходу: роутер раз в полчаса продлевает адрес у провайдера и
+// сбрасывает таблицу NAT, меняется сеть, засыпает Wi-Fi. Соединение при этом
+// живое (ключи DTLS, канал данных, слоты медиа), умер только путь пакетов.
+// Вместо нового соединения (звонок и трансляция обрываются) ищем новый путь
+// в том же: предложение с новыми ufrag/pwd и кандидатами идет через канал
+// пары на публичных серверах (канал данных в этот момент не доходит). Целиком
+// SDP туда не влезает (ntfy - до 4 КБ), поэтому шлем только ICE и подставляем
+// его в последнее описание друга.
+
+// iceOf достает из SDP ufrag, pwd и UDP-кандидатов (с max-bundle путь один).
+export function iceOf(sdp) {
+  const ufrag = (sdp.match(/^a=ice-ufrag:(\S+)/m) || [])[1];
+  const pwd = (sdp.match(/^a=ice-pwd:(\S+)/m) || [])[1];
+  const first = sdp.split(/(?=^m=)/m)[1] || sdp;
+  const seen = new Set();
+  const cands = [];
+  for (const m of first.matchAll(/^a=(candidate:[^\r\n]+)/gm)) {
+    const c = m[1];
+    if (!/ udp /i.test(c) || seen.has(c)) continue;
+    seen.add(c);
+    cands.push(c);
+  }
+  return { ufrag, pwd, cands: cands.slice(0, 10) };
+}
+
+// withIce подставляет новые ufrag/pwd во все секции, убирает старых
+// кандидатов и кладет новых в первую медиа-секцию.
+export function withIce(sdp, ice) {
+  const nl = sdp.includes("\r\n") ? "\r\n" : "\n";
+  return sdp.split(/(?=^m=)/m).map((sec, i) => {
+    let out = sec
+      .replace(/^a=ice-ufrag:\S+/gm, "a=ice-ufrag:" + ice.ufrag)
+      .replace(/^a=ice-pwd:\S+/gm, "a=ice-pwd:" + ice.pwd)
+      .replace(/^a=(candidate:|end-of-candidates)[^\r\n]*\r?\n/gm, "");
+    if (i === 1 && ice.cands.length) {
+      out = out.replace(/^(a=ice-pwd:[^\r\n]*\r?\n)/m, (l) => l + ice.cands.map((c) => "a=" + c + nl).join(""));
+    }
+    return out;
+  }).join("");
+}
+
+const RESTART_AFTER = 1500; // «disconnected» часто проходит сам за секунду - ждем
+const RESTART_RETRY = 9000; // нет связи после попытки - новая попытка
+const RESTART_GIVEUP = 40000; // так и не нашли путь - по-старому: соединение заново
+
 export class Peer extends EventTarget {
-  // opts: { iceServers(), stunReady(), voiceKbps(), codec() }
+  // opts: { iceServers(), stunReady(), voiceKbps(), codec(), signal(kind, data) }
   constructor(friend, opts) {
     super();
     this.friend = friend;
@@ -128,9 +190,25 @@ export class Peer extends EventTarget {
     pc.onconnectionstatechange = () => {
       if (pc !== this.pc) return;
       const s = pc.connectionState;
-      if (s === "failed" || s === "closed") this._lost("ice " + s);
-      else if (s === "disconnected" && this.connected) this._setState("unstable");
-      else if (s === "connected" && this.state === "unstable") this._setState("connected");
+      if (s === "closed") return this._lost("ice closed");
+      if (s === "connected") {
+        if (this.trouble) {
+          const sec = ((Date.now() - this.trouble) / 1000).toFixed(1);
+          this.emit("note", `связь восстановлена за ${sec} с` + (this.restarts ? `, перезапусков ICE: ${this.restarts}` : ""));
+        }
+        this._troubleEnd();
+        if (this.state === "unstable") this._setState("connected");
+        return;
+      }
+      if (s !== "disconnected" && s !== "failed") return;
+      // соединения еще не было или друг не умеет перезапуск - по-старому
+      if (!this.connected || !this.remoteRestart || !this.opts.signal) {
+        if (s === "failed") this._lost("ice failed");
+        else if (this.connected) this._setState("unstable");
+        return;
+      }
+      this._setState("unstable");
+      this._troubleStart(s === "failed" ? 0 : RESTART_AFTER);
     };
     pc.onicecandidate = (e) => {
       if (e.candidate && this.dc && this.dc.readyState === "open") this.send({ k: "ice", c: e.candidate.toJSON() });
@@ -187,6 +265,7 @@ export class Peer extends EventTarget {
     dc.onopen = () => {
       if (dc !== this.dc) return;
       this._setState("connected");
+      this.send({ k: "caps", iceRestart: 1 }); // старые версии такое сообщение пропускают
       if (this.role === "offerer") this._addMedia();
     };
     dc.onclose = () => { if (dc === this.dc) this._lost("канал закрыт"); };
@@ -196,6 +275,8 @@ export class Peer extends EventTarget {
       try { m = JSON.parse(e.data); } catch (err) { return; }
       if (m.k === "sdp") this._onSDP(m.d).catch((err) => console.warn("sdp", err));
       else if (m.k === "ice") this.pc && this.pc.addIceCandidate(m.c).catch(() => {});
+      else if (m.k === "caps") this.remoteRestart = !!m.iceRestart;
+      else if (m.k === "sig") this.onSignal(m.kind, m.d).catch((err) => this.emit("note", "перезапуск ICE: " + err.message));
       else this.emit("message", m);
     };
   }
@@ -248,7 +329,7 @@ export class Peer extends EventTarget {
 
   async _renegotiate() {
     if (this.role !== "offerer" || !this.dc || this.dc.readyState !== "open") return;
-    if (this.negotiating) { this.again = true; return; }
+    if (this.negotiating || this.restartId) { this.again = true; return; }
     this.negotiating = true;
     try {
       const offer = await this.pc.createOffer();
@@ -366,6 +447,112 @@ export class Peer extends EventTarget {
     return out;
   }
 
+  // ---------- перезапуск ICE ----------
+
+  // _troubleStart: путь пропал. Предлагает новый тот, кто делал первое
+  // предложение; второй только просит его об этом (вдруг тот обрыва не видит).
+  _troubleStart(delay) {
+    if (!this.trouble) {
+      this.trouble = Date.now();
+      this.restarts = 0;
+      this.emit("note", "путь пропал (" + this.pc.connectionState + "), ищу новый");
+      this.giveUp = setTimeout(() => {
+        if (this.pc && this.pc.connectionState === "connected") return this._troubleEnd();
+        this.emit("note", `новый путь не нашелся за ${RESTART_GIVEUP / 1000} с, соединяюсь заново`);
+        this._lost("ice restart не помог");
+      }, RESTART_GIVEUP);
+    }
+    if (this.restartTimer) return;
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null;
+      if (!this.pc) return;
+      if (this.pc.connectionState === "connected") return this._troubleEnd(); // вернулось без события
+      if (this.role === "offerer") this._iceRestart().catch((e) => this.emit("note", "перезапуск ICE: " + e.message));
+      else this._signal("ice-kick", {});
+      this._troubleStart(RESTART_RETRY); // следующая попытка, если эта не помогла
+    }, delay);
+  }
+
+  _troubleEnd() {
+    clearTimeout(this.restartTimer);
+    clearTimeout(this.giveUp);
+    this.restartTimer = this.giveUp = null;
+    this.trouble = 0;
+  }
+
+  _signal(kind, obj) {
+    // канал данных мог и выжить (обрыв только в одну сторону) - шлем и по нему
+    this.send({ k: "sig", kind, d: obj });
+    this.opts.signal(kind, JSON.stringify(obj)).catch(() => {});
+  }
+
+  async _iceRestart() {
+    const pc = this.pc;
+    if (!pc || !pc.currentRemoteDescription) return;
+    if (pc.signalingState === "have-local-offer") {
+      // прошлое предложение (перезапуск или пересогласование медиа) осталось без ответа
+      if (this.negotiating) this.again = true;
+      this.negotiating = false;
+      await pc.setLocalDescription({ type: "rollback" });
+    }
+    if (pc.signalingState !== "stable") return;
+    this.restarts = (this.restarts || 0) + 1;
+    const id = Date.now();
+    this.restartId = id;
+    const offer = await pc.createOffer({ iceRestart: true });
+    await pc.setLocalDescription({ type: "offer", sdp: tuneSDP(offer.sdp, this.opts.voiceKbps()) });
+    await gatheredAgain(pc);
+    if (pc !== this.pc || this.restartId !== id) return;
+    const ice = iceOf(pc.localDescription.sdp);
+    this.emit("note", `перезапуск ICE ${this.restarts}: кандидатов ${ice.cands.length}`);
+    this._signal("ice-offer", { id, ...ice });
+    // ответа нет (связь вернулась сама, друг не получил) - не держим пересогласование медиа
+    setTimeout(async () => {
+      if (pc !== this.pc || this.restartId !== id || pc.signalingState !== "have-local-offer") return;
+      this.restartId = null;
+      await pc.setLocalDescription({ type: "rollback" }).catch(() => {});
+      if (this.again && pc.connectionState === "connected") {
+        this.again = false;
+        this._renegotiate();
+      }
+    }, 15000);
+  }
+
+  // onSignal: событие перезапуска от друга (через канал пары или канал данных).
+  async onSignal(kind, data) {
+    const pc = this.pc;
+    if (!pc || !this.connected) return;
+    const m = typeof data === "string" ? JSON.parse(data) : data;
+    if (kind === "ice-kick") {
+      if (this.role === "offerer" && Date.now() - (this.kickAt || 0) > 3000) {
+        this.kickAt = Date.now();
+        this.emit("note", "друг потерял путь, ищу новый");
+        this._iceRestart().catch((e) => this.emit("note", "перезапуск ICE: " + e.message));
+      }
+    } else if (kind === "ice-offer") {
+      if (this.role === "offerer" || !m.ufrag || !(m.id > (this.restartIn || 0))) return;
+      this.restartIn = m.id;
+      if (!pc.currentRemoteDescription) return;
+      if (pc.signalingState !== "stable") await pc.setLocalDescription({ type: "rollback" }).catch(() => {});
+      await pc.setRemoteDescription({ type: "offer", sdp: withIce(pc.currentRemoteDescription.sdp, m) });
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription({ type: "answer", sdp: tuneSDP(answer.sdp, this.opts.voiceKbps()) });
+      await gatheredAgain(pc);
+      if (pc !== this.pc) return;
+      const ice = iceOf(pc.localDescription.sdp);
+      this.emit("note", `друг ищет новый путь, отвечаю (кандидатов ${ice.cands.length})`);
+      this._signal("ice-answer", { id: m.id, ...ice });
+    } else if (kind === "ice-answer") {
+      if (this.role !== "offerer" || m.id !== this.restartId || pc.signalingState !== "have-local-offer") return;
+      this.restartId = null;
+      await pc.setRemoteDescription({ type: "answer", sdp: withIce(pc.currentRemoteDescription.sdp, m) });
+      if (this.again) {
+        this.again = false;
+        this._renegotiate();
+      }
+    }
+  }
+
   // ---------- конец ----------
 
   _lost(why) {
@@ -375,6 +562,9 @@ export class Peer extends EventTarget {
   }
 
   close(silent) {
+    this._troubleEnd();
+    this.restartId = null;
+    this.remoteRestart = false;
     if (this.dc) { this.dc.onclose = null; try { this.dc.close(); } catch (e) { /* уже закрыт */ } }
     if (this.pc) { this.pc.onconnectionstatechange = null; try { this.pc.close(); } catch (e) { /* уже закрыт */ } }
     this.pc = this.dc = null;

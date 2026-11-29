@@ -915,14 +915,23 @@ function iceServers() {
 function getPeer(id) {
   let p = peerOf(id);
   if (p) return p;
-  p = new Peer(fr(id), { iceServers, stunReady, voiceKbps: () => S.media.voiceKbps, codec: () => S.media.codec });
+  p = new Peer(fr(id), {
+    iceServers, stunReady, voiceKbps: () => S.media.voiceKbps, codec: () => S.media.codec,
+    signal: (kind, data) => api("auto/send", { to: id, kind, data }),
+  });
   p.addEventListener("state", (e) => onPeerState(id, e.detail));
+  p.addEventListener("note", (e) => peerLog(id, e.detail));
   p.addEventListener("message", (e) => onPeerMessage(id, e.detail).catch(fail));
   p.addEventListener("binary", (e) => onPeerBinary(id, e.detail));
   p.addEventListener("media", () => onPeerMedia(id));
   p.addEventListener("lost", (e) => onPeerLost(id, e.detail));
   S.peers.set(id, p);
   return p;
+}
+
+// peerLog пишет строку в журнал программы: «Соединение с <друг>: <текст>»
+function peerLog(id, text) {
+  api("peer/state", { friend: id, state: text }).catch(() => {});
 }
 
 function onPeerState(id, st) {
@@ -1174,12 +1183,13 @@ async function onAuto(ev) {
   const id = ev.from;
   if (!fr(id)) return;
   const p = getPeer(id);
+  if (ev.kind.startsWith("ice-")) return p.onSignal(ev.kind, ev.data || "{}");
   if (ev.kind === "hello") {
     if (p.connected) {
       // друг зовет - значит, у него соединения нет (перезапустился), наше уже мертвое
       if (Date.now() - (p.connectedAt || 0) < 8000) return;
-      if (S.call && S.call.id === id) endCall("Соединение потеряно");
-      p.close(true);
+      peerLog(id, "друг зовет заново, наше соединение закрываю");
+      p._lost("друг соединяется заново"); // звонок ждет восстановления, а не завершается
     }
     if (S.me.id < id) autoOffer(id);
     else if (!ev.reply) autoHello(id, true);
@@ -1188,7 +1198,11 @@ async function onAuto(ev) {
     if (ev.ts && ev.ts <= (p.lastOfferTs || 0)) return;
     p.lastOfferTs = ev.ts || Date.now();
     const inv = await api("invite/open", { code: ev.data });
-    if (S.call && S.call.id === id) endCall();
+    // друг соединяется заново: звонок ждет восстановления (resume), а не завершается
+    if (S.call && S.call.id === id) {
+      if (S.call.state === "active" || S.call.state === "reconnecting") callLost();
+      else endCall();
+    }
     p.autoAt = Date.now();
     const code = await p.acceptOffer(inv);
     await api("auto/send", { to: id, kind: "answer", data: code });
@@ -1622,6 +1636,7 @@ async function activateCall(resumed) {
   closeIncoming();
   c.state = "active";
   c.started = Date.now();
+  peerLog(c.id, resumed ? "звонок: вошел обратно после перезапуска" : "звонок: начат");
   sfx.play("join");
   const p = peerOf(c.id);
   try {
@@ -1674,6 +1689,7 @@ function callLost() {
   const c = S.call;
   if (c.state !== "reconnecting") {
     c.state = "reconnecting";
+    peerLog(c.id, "звонок: связь прервалась, жду восстановления");
     toast("Связь со звонком прервалась, восстанавливаю…", "err");
   }
   // свой захват шел отдельным соединением к другу - после восстановления запустим заново
@@ -1722,6 +1738,7 @@ async function resumeCall() {
   sendState();
   syncPTT();
   if (was === "reconnecting") {
+    peerLog(c.id, "звонок: восстановлен");
     sfx.play("join");
     toast("Звонок восстановлен", "ok");
   }
@@ -1738,6 +1755,7 @@ async function rejoinCall(id) {
 function endCall(reason) {
   const c = S.call;
   if (!c) return;
+  peerLog(c.id, `звонок: завершен (${c.state}${reason ? ", " + reason : ""})`);
   clearCallMark();
   clearTimeout(c.timer);
   sfx.stopRing();
