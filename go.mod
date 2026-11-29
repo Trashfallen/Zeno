@@ -1,6 +1,6 @@
 module zeno
 
-go 1.26.0
+go 1.26.11
 
 require (
 	filippo.io/edwards25519 v1.1.0
