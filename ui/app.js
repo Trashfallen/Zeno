@@ -883,7 +883,8 @@ function openImageViewer(mid) {
   const ov = h("div", { class: "iv-overlay" }, stage, prev, next, bar);
 
   const apply = () => {
-    img.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
+    // картинка стоит углом в центре окна: -50% ставит ее центр в центр, масштаб - вокруг центра
+    img.style.transform = `translate(-50%, -50%) translate(${x}px, ${y}px) scale(${scale})`;
     zoomLbl.textContent = Math.round(scale * 100) + "%";
     stage.classList.toggle("zoomed", scale > fit + 1e-3);
   };
