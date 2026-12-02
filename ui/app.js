@@ -6,7 +6,7 @@ import { Peer, SLOTS, DEFAULT_STUN, SCREEN_PRESETS, isOldDefaultStun, gathered }
 
 const MEDIA_DEFAULTS = {
   ...VOICE_DEFAULTS,
-  screenPreset: "1080p60", screenMode: "motion", screenAudio: true, captureMode: "native", codec: "h264", camRes: "720p",
+  screenPreset: "1080p60", screenMode: "motion", screenAudio: true, screenAudioScope: "window", captureMode: "native", codec: "h264", camRes: "720p",
   stun: "", turnUrl: "", turnUser: "", turnPass: "", // stun пусто - выбор программы (stun.go)
   sounds: true, notifyMessages: true,
   stageHeight: 0, // высота окна звонка, 0 - по умолчанию
@@ -844,7 +844,9 @@ function fileView(m) {
     const img = h("img", { class: "att-img", alt: f.name, title: f.path ? "Открыть" : f.name, draggable: "false" });
     if (blobs.has(m.id)) img.src = blobs.get(m.id);
     else loadImage(m, img);
-    if (f.path) img.onclick = open(false);
+    imgMsgs.set(m.id, m);
+    img.title = f.name;
+    img.onclick = (e) => { e.stopPropagation(); openImageViewer(m.id); };
     return h("div", { class: "att-imgbox", "data-mid": m.id }, img, bar);
   }
   const sub = f.fail ? "не передан" : busy ? `${fmtSize(f.size)} · ${Math.round(m.progress * 100)}%` : fmtSize(f.size);
@@ -853,6 +855,125 @@ function fileView(m) {
     h("div", { class: "att-info" }, h("div", { class: "att-name", title: f.name }, f.name), h("div", { class: "att-sub" }, sub), bar),
     f.path && !busy ? h("button", { class: "icon-btn", title: "Открыть", html: icon("file", 18), onclick: open(false) }) : null,
     f.path && !busy ? h("button", { class: "icon-btn", title: "Показать в папке", html: icon("folder", 18), onclick: open(true) }) : null);
+}
+
+// ---------- просмотр картинок из чата ----------
+// Клик по картинке открывает ее поверх Zeno: колесо - масштаб к курсору,
+// перетаскивание - сдвиг, двойной клик - 100% / по размеру окна, стрелки -
+// соседние картинки этого чата, Esc или клик мимо - закрыть.
+
+const imgMsgs = new Map(); // id сообщения -> сообщение с картинкой (для просмотра)
+
+function openImageViewer(mid) {
+  const ids = () => [...document.querySelectorAll("#messages .att-imgbox[data-mid]")].map((b) => b.dataset.mid).filter((id) => imgMsgs.has(id));
+  let cur = mid;
+  let scale = 1, fit = 1, x = 0, y = 0;
+  const img = h("img", { class: "iv-img", alt: "", draggable: "false" });
+  const stage = h("div", { class: "iv-stage" }, img);
+  const name = h("div", { class: "iv-name" });
+  const zoomLbl = h("div", { class: "iv-zoom" });
+  const btn = (ic, title, fn) => h("button", { class: "iv-btn", title, html: icon(ic, 20), onclick: (e) => { e.stopPropagation(); fn(); } });
+  const prev = h("button", { class: "iv-nav prev", title: "Предыдущая (←)", html: icon("down", 28), onclick: (e) => { e.stopPropagation(); step(-1); } });
+  const next = h("button", { class: "iv-nav next", title: "Следующая (→)", html: icon("down", 28), onclick: (e) => { e.stopPropagation(); step(1); } });
+  const bar = h("div", { class: "iv-bar" }, name, zoomLbl,
+    btn("copy", "Копировать картинку", copy),
+    btn("file", "Открыть в программе Windows", () => { const m = imgMsgs.get(cur); if (m.file.path) api("file/open", { path: m.file.path }).catch(fail); }),
+    btn("folder", "Показать в папке", () => { const m = imgMsgs.get(cur); if (m.file.path) api("file/open", { path: m.file.path, reveal: true }).catch(fail); }),
+    btn("x", "Закрыть (Esc)", close));
+  const ov = h("div", { class: "iv-overlay" }, stage, prev, next, bar);
+
+  const apply = () => {
+    img.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
+    zoomLbl.textContent = Math.round(scale * 100) + "%";
+    stage.classList.toggle("zoomed", scale > fit + 1e-3);
+  };
+  const fitNow = () => {
+    const w = img.naturalWidth || 1, hh = img.naturalHeight || 1;
+    fit = Math.min(1, (stage.clientWidth - 48) / w, (stage.clientHeight - 48) / hh);
+    scale = fit;
+    x = y = 0;
+    apply();
+  };
+  const zoomAt = (k, cx, cy) => {
+    const ns = Math.min(8, Math.max(fit * 0.5, scale * k));
+    const r = stage.getBoundingClientRect();
+    const px = cx - r.left - r.width / 2, py = cy - r.top - r.height / 2;
+    x = px - ((px - x) * ns) / scale;
+    y = py - ((py - y) * ns) / scale;
+    scale = ns;
+    if (scale <= fit + 1e-3) x = y = 0;
+    apply();
+  };
+  function show(id) {
+    cur = id;
+    const m = imgMsgs.get(id);
+    name.textContent = m.file.name;
+    img.style.opacity = "0";
+    const set = (url) => {
+      img.onload = () => { img.style.opacity = "1"; fitNow(); };
+      img.src = url;
+    };
+    if (blobs.has(id)) set(blobs.get(id));
+    else loadImage(m, { set src(u) { set(u); }, replaceWith() { name.textContent = m.file.name + " - файл удален"; } });
+    const list = ids(), i = list.indexOf(id);
+    prev.hidden = i <= 0;
+    next.hidden = i < 0 || i >= list.length - 1;
+  }
+  function step(d) {
+    const list = ids(), i = list.indexOf(cur);
+    if (i >= 0 && list[i + d]) show(list[i + d]);
+  }
+  async function copy() {
+    try {
+      const c = document.createElement("canvas");
+      c.width = img.naturalWidth;
+      c.height = img.naturalHeight;
+      c.getContext("2d").drawImage(img, 0, 0);
+      const blob = await new Promise((r) => c.toBlob(r, "image/png"));
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      toast("Картинка скопирована");
+    } catch (e) { fail(new Error("Не скопировалось: " + e.message)); }
+  }
+  function close() {
+    ov.remove();
+    document.removeEventListener("keydown", onKey);
+    window.removeEventListener("resize", fitNow);
+  }
+  const onKey = (e) => {
+    if (e.key === "Escape") close();
+    else if (e.key === "ArrowLeft") step(-1);
+    else if (e.key === "ArrowRight") step(1);
+    else if (e.key === "0" || e.key === "Home") fitNow();
+    else if (e.ctrlKey && (e.key === "c" || e.key === "с")) copy();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  };
+  stage.addEventListener("wheel", (e) => { e.preventDefault(); zoomAt(e.deltaY < 0 ? 1.2 : 1 / 1.2, e.clientX, e.clientY); }, { passive: false });
+  stage.addEventListener("dblclick", (e) => {
+    if (scale > fit + 1e-3) fitNow();
+    else zoomAt(Math.max(1, fit * 2) / scale, e.clientX, e.clientY);
+  });
+  let drag = null, moved = false;
+  stage.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    drag = { sx: e.clientX, sy: e.clientY, x, y };
+    moved = false;
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!drag || scale <= fit + 1e-3) return;
+    x = drag.x + e.clientX - drag.sx;
+    y = drag.y + e.clientY - drag.sy;
+    if (Math.abs(e.clientX - drag.sx) + Math.abs(e.clientY - drag.sy) > 3) moved = true;
+    apply();
+  });
+  window.addEventListener("mouseup", () => { drag = null; }, { once: false });
+  // клик мимо картинки (не перетаскивание) закрывает
+  stage.addEventListener("click", (e) => { if (e.target === stage && !moved) close(); });
+  document.addEventListener("keydown", onKey);
+  window.addEventListener("resize", fitNow);
+  $("#modals").append(ov);
+  show(mid);
 }
 
 $("#attachBtn").onclick = () => $("#fileInput").click();
@@ -1964,7 +2085,11 @@ function openScreenPicker() {
       h("div", { class: "sp-hint" }, "Видеокарта: свой захват и аппаратный кодер, держит 60 к/с под игрой. Браузер - как раньше")),
     h("label", { class: "sp-set sp-audio sp-wide" },
       h("div", {}, h("div", { class: "sp-label" }, "Звук системы"), h("div", { class: "sp-hint" }, "Можно включить и выключить во время трансляции")),
-      h("span", { class: "switch" }, audio, h("i"))));
+      h("span", { class: "switch" }, audio, h("i"))),
+    h("div", { class: "sp-set sp-wide" }, h("div", { class: "sp-label" }, "Звук при трансляции окна"),
+      chipGroup([["window", "Только это окно"], ["system", "Весь компьютер"]], S.media.screenAudioScope === "system" ? "system" : "window",
+        (v) => setMedia({ screenAudioScope: v }, restartScreenAudio)),
+      h("div", { class: "sp-hint" }, "Только окно: друг слышит игру, без Telegram и уведомлений. Работает при захвате через видеокарту. Экран - всегда весь компьютер, кроме Zeno")));
 
   const box = h("div", { class: "modal sp-modal" },
     h("div", { class: "sp-head" },
@@ -2130,12 +2255,14 @@ async function beginScreen(id, viaBrowser) {
   renderAll();
 }
 
-// ownScreenStream - поток для своего захвата без браузера: звук системы от
-// программы (WASAPI без звука Zeno, ворклет sysaudio) и превью из снимков
-// экрана на холсте. stop() обрывает оба.
+// ownScreenStream - поток для своего захвата без браузера: звук от программы
+// (WASAPI, ворклет sysaudio) и превью из снимков экрана на холсте. Звук окна -
+// только его процессы (настройка screenAudioScope), экрана - все, кроме Zeno.
+// stop() обрывает оба, restartAudio() - заново со звуком по текущей настройке.
 async function ownScreenStream(id) {
   const ac = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
   const ctl = new AbortController();
+  let audioCtl = null;
   let stopped = false;
   let timer = 0;
   const stop = () => {
@@ -2143,6 +2270,7 @@ async function ownScreenStream(id) {
     stopped = true;
     clearTimeout(timer);
     ctl.abort();
+    if (audioCtl) audioCtl.abort();
     ac.close().catch(() => {});
   };
   try {
@@ -2152,15 +2280,22 @@ async function ownScreenStream(id) {
     dst.channelCount = 2;
     node.connect(dst);
     await ac.resume().catch(() => {});
-    const r = await apiRaw("sysaudio/stream", { signal: ctl.signal });
-    if (!r.ok) throw new Error(((await r.json().catch(() => null)) || {}).error || "HTTP " + r.status);
-    (async () => {
+    const startAudio = async () => {
+      if (audioCtl) audioCtl.abort();
+      const actl = new AbortController();
+      audioCtl = actl;
+      const onlyWindow = id.startsWith("w") && S.media.screenAudioScope !== "system";
+      const r = await apiRaw("sysaudio/stream" + (onlyWindow ? "?window=" + encodeURIComponent(id) : ""), { signal: actl.signal });
+      if (!r.ok) throw new Error(((await r.json().catch(() => null)) || {}).error || "HTTP " + r.status);
+      pumpAudio(r, actl);
+    };
+    const pumpAudio = (r, actl) => (async () => {
       const rd = r.body.getReader();
       let rest = new Uint8Array(0);
       try {
         for (;;) {
           const { value, done } = await rd.read();
-          if (done || stopped) break;
+          if (done || stopped || actl.signal.aborted) break;
           let b = value;
           if (rest.length) {
             b = new Uint8Array(rest.length + value.length);
@@ -2175,6 +2310,7 @@ async function ownScreenStream(id) {
         }
       } catch (e) { /* оборвали */ }
     })();
+    await startAudio();
 
     // превью у себя: снимки источника на холсте, размер - по первому снимку
     const W = 960;
@@ -2211,7 +2347,8 @@ async function ownScreenStream(id) {
       if (!stopped) timer = setTimeout(frame, Math.max(0, 1000 / fps - (performance.now() - t0)));
     };
     await frame();
-    return { stream: new MediaStream([track, dst.stream.getAudioTracks()[0]]), stop };
+    const restartAudio = () => startAudio().catch((e) => toast("Звук трансляции: " + e.message, "err"));
+    return { stream: new MediaStream([track, dst.stream.getAudioTracks()[0]]), stop, restartAudio };
   } catch (e) {
     stop();
     throw e;
@@ -3126,9 +3263,17 @@ $("#sbScreenOpts").onclick = (e) => {
     menuItem("Плавность (игры, видео)", S.media.screenMode === "motion", () => setMedia({ screenMode: "motion" }, tuneScreen)),
     menuItem("Четкость (текст, код)", S.media.screenMode === "detail", () => setMedia({ screenMode: "detail" }, tuneScreen)),
     h("div", { class: "menu-sep" }),
-    menuItem("Звук системы", S.media.screenAudio, () => setMedia({ screenAudio: !S.media.screenAudio }, applyScreenAudio)));
+    menuItem("Звук системы", S.media.screenAudio, () => setMedia({ screenAudio: !S.media.screenAudio }, applyScreenAudio)),
+    menuItem("Звук только этого окна", S.media.screenAudioScope !== "system",
+      () => setMedia({ screenAudioScope: S.media.screenAudioScope === "system" ? "window" : "system" }, restartScreenAudio)));
   openMenu(e.currentTarget, items, "up");
 };
+
+// restartScreenAudio: сменился выбор «только окно / весь компьютер» - звук
+// своего захвата берется заново, дорожка у друга та же
+function restartScreenAudio() {
+  if (S.screenOwn) S.screenOwn.restartAudio();
+}
 
 // applyScreenAudio: звук трансляции захвачен всегда, галочка только включает его отправку
 async function applyScreenAudio() {
@@ -3217,6 +3362,46 @@ function videoFor(key, track, opts = {}) {
   return v;
 }
 
+// zoomable - приближение трансляции колесом к курсору (до 8x), перетаскивание
+// мышью, пока приближено; плашка с масштабом сбрасывает. Масштаб живет на
+// самом <video> - плитки перерисовываются, а видео то же.
+function zoomable(tile, v) {
+  const z = v.zoom || (v.zoom = { s: 1, x: 0, y: 0 });
+  const badge = h("button", { class: "zoom-badge", title: "Сбросить приближение", onclick: (e) => { e.stopPropagation(); set(1, 0, 0); } });
+  tile.append(badge);
+  function clamp() {
+    const r = tile.getBoundingClientRect();
+    const mx = (r.width * (z.s - 1)) / 2, my = (r.height * (z.s - 1)) / 2;
+    z.x = Math.max(-mx, Math.min(mx, z.x));
+    z.y = Math.max(-my, Math.min(my, z.y));
+  }
+  function set(s, x, y) {
+    Object.assign(z, { s, x, y });
+    clamp();
+    v.style.transform = z.s > 1 ? `translate(${z.x}px, ${z.y}px) scale(${z.s})` : "";
+    tile.classList.toggle("zoomed", z.s > 1);
+    badge.textContent = Math.round(z.s * 100) + "%  x";
+    badge.hidden = z.s <= 1;
+  }
+  set(z.s, z.x, z.y);
+  tile.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const ns = Math.min(8, Math.max(1, z.s * (e.deltaY < 0 ? 1.25 : 1 / 1.25)));
+    const r = tile.getBoundingClientRect();
+    const px = e.clientX - r.left - r.width / 2, py = e.clientY - r.top - r.height / 2;
+    set(ns, px - ((px - z.x) * ns) / z.s, py - ((py - z.y) * ns) / z.s);
+  }, { passive: false });
+  tile.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || z.s <= 1 || e.target.closest("button")) return;
+    e.preventDefault();
+    const sx = e.clientX, sy = e.clientY, ox = z.x, oy = z.y;
+    const move = (m) => set(z.s, ox + m.clientX - sx, oy + m.clientY - sy);
+    const up = () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up); };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  });
+}
+
 function renderStage() {
   const stage = $("#stage");
   const c = S.call;
@@ -3257,8 +3442,9 @@ function renderStage() {
   const screenTile = (who) => {
     const me = who === "myscreen";
     const track = me ? S.screen.getVideoTracks()[0] : remoteScreen(p);
+    const sv = videoFor(who, track, { dbl: () => setFull(!S.full) });
     const tile = h("div", { class: "tile screen", "data-who": who },
-      videoFor(who, track, { dbl: () => setFull(!S.full) }),
+      sv,
       h("span", { class: "live" }, "В ЭФИРЕ"),
       h("div", { class: "tile-label" }, me ? "Ваша трансляция" : `${f.nick} транслирует экран`),
       h("div", { class: "stats", hidden: !S.showStats }),
@@ -3273,6 +3459,7 @@ function renderStage() {
       const v = vol(f.id);
       if (v.streamMuted || v.stream !== 100) tile.append(h("span", { class: "vol-badge" + (v.streamMuted ? " muted" : "") }, v.streamMuted ? "звук выкл" : v.stream + "%"));
     }
+    zoomable(tile, sv);
     tile.oncontextmenu = (e) => screenMenu(e, who);
     return tile;
   };
@@ -4143,7 +4330,29 @@ function secApp() {
       api("settings", { update_on_start: v }).catch(fail);
     }),
     h("div", { class: "row-set" }, h("div", { class: "rs-text" }, h("div", { class: "rs-title" }, "Zeno " + S.version), status), updBtn),
+    logRow(),
   ];
+}
+
+// logRow - «Отправить журнал»: zeno.log и журналы падений уходят на сервер
+// разработчика. После падения Zeno отправляет их сам. Нет своего сервера в
+// сборке - строки нет.
+function logRow() {
+  const row = h("div", { class: "row-set", hidden: true });
+  const sub = h("div", { class: "rs-sub" }, "Если что-то сломалось - журнал поможет найти причину. После падения Zeno отправляет его сам.");
+  const btn = h("button", { class: "btn small" }, "Отправить журнал");
+  btn.onclick = async () => {
+    btn.disabled = true;
+    sub.textContent = "Отправляю…";
+    try {
+      await api("logs/upload");
+      sub.textContent = "Журнал отправлен разработчику.";
+    } catch (e) { sub.textContent = e.message; }
+    btn.disabled = false;
+  };
+  row.append(h("div", { class: "rs-text" }, h("div", { class: "rs-title" }, "Журнал для разработчика"), sub), btn);
+  api("relay/info").then((r) => { row.hidden = !r.builtin; }).catch(() => {});
+  return row;
 }
 
 async function logout() {

@@ -163,11 +163,13 @@ func newRendezvous(app *App) *Rendezvous {
 	return r
 }
 
+// brokers: свой сервер из сборки (если есть) первым, дальше серверы из
+// настроек или встроенный список публичных.
 func (r *Rendezvous) brokers() []string {
 	var out []string
 	for _, l := range strings.Fields(r.app.cfg.Str("brokers")) {
 		l = strings.TrimSpace(l)
-		for _, p := range []string{"tcp://", "ssl://", "ws://", "wss://", "https://", "http://"} {
+		for _, p := range []string{"tcp://", "ssl://", "ws://", "wss://", "https://", "http://", relayScheme} {
 			if strings.HasPrefix(l, p) {
 				out = append(out, l)
 				break
@@ -175,7 +177,10 @@ func (r *Rendezvous) brokers() []string {
 		}
 	}
 	if len(out) == 0 {
-		return defaultBrokers
+		out = defaultBrokers
+	}
+	if b := builtinRelay(); b != "" {
+		out = append([]string{b}, out...)
 	}
 	return out
 }

@@ -233,8 +233,18 @@ func (s *Server) sysAudioStream(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, M{"error": "поток не поддерживается"})
 		return
 	}
+	// ?window=<id источника>: только звук процессов этого окна
+	var o sysaudio.Options
+	what := "все, кроме Zeno"
+	if id := r.URL.Query().Get("window"); id != "" {
+		if src, ok := screenpick.Find(id); ok {
+			if o.PID = src.ProcessID(); o.PID != 0 {
+				what = fmt.Sprintf("только окно %q (процесс %d)", src.Name, o.PID)
+			}
+		}
+	}
 	ch := make(chan []float32, 64)
-	stop, err := sysaudio.Start(func(b []float32) {
+	stop, err := sysaudio.Start(o, func(b []float32) {
 		select {
 		case ch <- b:
 		default: // страница не успевает - кусок теряем, задержка не копится
@@ -246,7 +256,7 @@ func (s *Server) sysAudioStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer stop()
-	logf("Звук системы: захват начат")
+	logf("Звук системы: захват начат, %s", what)
 	defer logf("Звук системы: захват остановлен")
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")

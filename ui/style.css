@@ -809,3 +809,39 @@ body.theater .stage-strip.collapsed { display: flex; }
 @keyframes updrun { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
 .upd-notes { width: 100%; max-height: 180px; overflow: auto; text-align: left; white-space: pre-line; background: var(--side); border-radius: 8px; padding: 10px 12px; color: var(--text); font-size: 13px; user-select: text; }
 .upd-btns { display: flex; gap: 8px; margin-top: 8px; }
+
+/* ---------- просмотр картинок из чата ---------- */
+.iv-overlay { position: fixed; inset: 0; z-index: 60; background: rgba(0, 0, 0, .88); animation: fade .12s ease-out; }
+.iv-stage { position: absolute; inset: 0 0 56px; display: grid; place-items: center; overflow: hidden; cursor: zoom-in; user-select: none; }
+.iv-stage.zoomed { cursor: grab; }
+.iv-stage.zoomed:active { cursor: grabbing; }
+.iv-img { max-width: none; max-height: none; transform-origin: center center; transition: opacity .12s; box-shadow: 0 8px 40px rgba(0, 0, 0, .6); pointer-events: none; }
+.iv-bar {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 56px; padding: 0 12px 0 20px;
+  display: flex; align-items: center; gap: 4px; background: rgba(17, 18, 20, .92); border-top: 1px solid rgba(255, 255, 255, .06);
+}
+.iv-name { flex: 1; min-width: 0; color: var(--head, #f2f3f5); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.iv-zoom { color: var(--muted, #949ba4); font-size: 13px; font-variant-numeric: tabular-nums; margin-right: 8px; min-width: 44px; text-align: right; }
+.iv-btn { width: 38px; height: 38px; border-radius: 8px; display: grid; place-items: center; color: #b5bac1; }
+.iv-btn:hover { background: rgba(255, 255, 255, .08); color: #fff; }
+.iv-nav {
+  position: absolute; top: calc(50% - 28px - 28px); width: 48px; height: 56px; border-radius: 10px;
+  display: grid; place-items: center; color: #fff; background: rgba(30, 31, 34, .7); opacity: .75;
+}
+.iv-nav:hover { opacity: 1; background: rgba(30, 31, 34, .95); }
+.iv-nav.prev { left: 16px; }
+.iv-nav.prev svg { transform: rotate(90deg); }
+.iv-nav.next { right: 16px; }
+.iv-nav.next svg { transform: rotate(-90deg); }
+.att-img { cursor: zoom-in; }
+
+/* приближение трансляции колесом */
+.tile.screen { overflow: hidden; }
+.tile.screen video { transform-origin: center center; }
+.tile.screen.zoomed { cursor: grab; }
+.tile.screen.zoomed:active { cursor: grabbing; }
+.zoom-badge {
+  position: absolute; left: 50%; top: 8px; transform: translateX(-50%); z-index: 2; padding: 3px 10px; border-radius: 12px;
+  background: rgba(0, 0, 0, .65); color: #fff; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums;
+}
+.zoom-badge:hover { background: rgba(0, 0, 0, .85); }

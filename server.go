@@ -220,6 +220,11 @@ func (s *Server) route(path string, body M) (any, error) {
 		on, _ := body["active"].(bool)
 		app.SetCaptureActive(on)
 		return nil, nil
+	case "logs/upload":
+		return nil, app.UploadLogs("manual")
+	case "relay/info":
+		_, _, ok := relayHTTP("/logs")
+		return M{"builtin": ok}, nil
 	case "screen/sources":
 		return M{"sources": app.ScreenSources()}, nil
 	case "screen/pick":

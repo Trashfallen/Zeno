@@ -16,14 +16,15 @@ func TestLoopbackLive(t *testing.T) {
 	if os.Getenv("ZENO_AUDIO_TEST") == "" {
 		t.Skip("ZENO_AUDIO_TEST=1 для живого теста")
 	}
+	var o Options
 	if os.Getenv("ZENO_AUDIO_INCLUDE") != "" {
-		loopbackMode = 0 // только свой процесс и дети: должен быть слышен только powershell
+		o.PID = uint32(os.Getpid()) // только свой процесс и дети: должен быть слышен только powershell
 	}
 	var mu sync.Mutex
 	var frames int
 	var sum float64
 	var peak float32
-	stop, err := Start(func(b []float32) {
+	stop, err := Start(o, func(b []float32) {
 		mu.Lock()
 		defer mu.Unlock()
 		frames += len(b) / Channels
@@ -66,13 +67,11 @@ func TestLoopbackExcludeLive(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var a, b []float32
-	loopbackMode = 0
-	stopA, err := Start(func(x []float32) { mu.Lock(); a = append(a, x...); mu.Unlock() })
+	stopA, err := Start(Options{PID: uint32(os.Getpid())}, func(x []float32) { mu.Lock(); a = append(a, x...); mu.Unlock() })
 	if err != nil {
 		t.Fatal(err)
 	}
-	loopbackMode = 1
-	stopB, err := Start(func(x []float32) { mu.Lock(); b = append(b, x...); mu.Unlock() })
+	stopB, err := Start(Options{}, func(x []float32) { mu.Lock(); b = append(b, x...); mu.Unlock() })
 	if err != nil {
 		t.Fatal(err)
 	}

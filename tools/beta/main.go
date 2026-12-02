@@ -5,6 +5,8 @@
 //	go run ./tools/beta remove <логин>   отозвать доступ
 //	go run ./tools/beta bind <код дружбы>...   привязать логин к ключу участника (сертификат v2)
 //	go run ./tools/beta strict on|off    принимать новых друзей только с сертификатом v2
+//	go run ./tools/beta relay set        адрес своего сервера (zeno+wss://...) из stdin, для всех участников
+//	go run ./tools/beta relay show|clear
 //	go run ./tools/beta list
 //
 // Сертификат v1 подписывает только логин, с ним можно выдать себя за участника.
@@ -17,6 +19,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -44,7 +47,7 @@ func keyPath() string {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Println("команды: add <логин>..., passwd <логин>, remove <логин>, bind <код дружбы>..., strict on|off, list")
+		fmt.Println("команды: add <логин>..., passwd <логин>, remove <логин>, bind <код дружбы>..., strict on|off, relay set|show|clear, list")
 		os.Exit(2)
 	}
 	f, err := load()
@@ -88,6 +91,42 @@ func main() {
 			f.Bound = append(f.Bound, b)
 			fmt.Printf("%-16s привязан ключ %s\n", login, id)
 		}
+	case "relay":
+		// адрес своего сервера: шифруется для каждого участника, в репозиторий открытым не попадает
+		master, err := masterKey(f)
+		if err != nil {
+			fail(err)
+		}
+		sub := ""
+		if len(args) > 0 {
+			sub = args[0]
+		}
+		switch sub {
+		case "show":
+			if v := f.RelayAdmin(master); v != "" {
+				fmt.Println(v)
+			} else {
+				fmt.Println("адрес не задан")
+			}
+			return
+		case "clear":
+			f.Relay = nil
+			fmt.Println("адрес своего сервера убран")
+		case "set":
+			// из stdin, а не аргументом: не остается в истории команд
+			fmt.Fprint(os.Stderr, "адрес (zeno+wss://host:port/ws?k=ключ): ")
+			line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+			v := strings.TrimSpace(line)
+			if !strings.HasPrefix(v, "zeno+") {
+				fail(errors.New("адрес должен начинаться с zeno+wss://"))
+			}
+			if err := sealRelayAll(f, master, v); err != nil {
+				fail(err)
+			}
+			fmt.Println("адрес зашифрован для участников:", len(f.Relay))
+		default:
+			fail(errors.New("relay set, relay show или relay clear"))
+		}
 	case "strict":
 		if len(args) != 1 || (args[0] != "on" && args[0] != "off") {
 			fail(errors.New("strict on или strict off"))
@@ -130,6 +169,11 @@ func main() {
 			f.Revoked = slices.DeleteFunc(f.Revoked, func(s string) bool { return s == login })
 			fmt.Printf("%-16s %s\n", login, pw)
 		}
+		if v := f.RelayAdmin(master); v != "" {
+			if err := sealRelayAll(f, master, v); err != nil {
+				fail(err)
+			}
+		}
 	case "remove":
 		for _, login := range args {
 			login = beta.NormLogin(login)
@@ -137,6 +181,7 @@ func main() {
 			if !slices.Contains(f.Revoked, login) {
 				f.Revoked = append(f.Revoked, login)
 			}
+			f.Relay = slices.DeleteFunc(f.Relay, func(r beta.RelayBox) bool { return r.Login == login })
 			fmt.Println("отозван:", login)
 		}
 	default:
@@ -146,6 +191,22 @@ func main() {
 		fail(err)
 	}
 	fmt.Println("beta_users.json обновлен - соберите и выпустите новую версию")
+}
+
+// sealRelayAll шифрует адрес своего сервера заново для всех участников.
+func sealRelayAll(f *beta.File, master ed25519.PrivateKey, v string) error {
+	f.Relay = nil
+	for _, u := range f.Users {
+		if slices.Contains(f.Revoked, u.Login) {
+			continue
+		}
+		r, err := beta.SealRelay(master, u.Login, v)
+		if err != nil {
+			return err
+		}
+		f.Relay = append(f.Relay, r)
+	}
+	return nil
 }
 
 // parseFriendCode достает логин и ключ из кода дружбы (формат как в profile.go).

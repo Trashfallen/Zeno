@@ -6,6 +6,7 @@ package main
 //	tcp://, ssl://         MQTT (порты 1883 / 8883) - самый быстрый
 //	ws://, wss://          MQTT через WebSocket (для сети выглядит как HTTPS)
 //	https://               ntfy (обычный HTTPS на 443, сообщения кэшируются на сервере)
+//	zeno+wss://            свой сервер (tools/relay), см. relay.go
 //
 // Все работают параллельно, сообщение уходит во все, принимается первое.
 
@@ -54,6 +55,9 @@ type transport interface {
 // dialTransport запускает подключение. onReady зовется при каждом (пере)подключении,
 // onMsg - на каждое сообщение. history - за сколько назад забирать кэш (ntfy).
 func dialTransport(url string, history time.Duration, onReady func(transport), onMsg func(topic string, payload []byte)) transport {
+	if strings.HasPrefix(url, relayScheme) {
+		return dialRelay(url, onReady, onMsg)
+	}
 	if strings.HasPrefix(url, "https://") || strings.HasPrefix(url, "http://") {
 		n := &ntfyT{base: strings.TrimRight(url, "/"), history: history, onReady: onReady, onMsg: onMsg,
 			wake: make(chan struct{}, 1), names: map[string]string{}}

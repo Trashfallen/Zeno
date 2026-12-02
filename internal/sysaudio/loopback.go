@@ -1,8 +1,9 @@
 // Package sysaudio - звук системы для трансляции без браузерного захвата.
 //
-// WASAPI process loopback (Windows 10 2004+) в режиме «все, кроме дерева
+// WASAPI process loopback (Windows 10 2004+). По умолчанию «все, кроме дерева
 // процессов Zeno»: голос друга и звуки программы (их играет WebView2 - дочерние
 // процессы Zeno) обратно другу не уходят, как restrictOwnAudio в браузере.
+// При трансляции окна - «только дерево процессов этого окна» (Options.PID).
 // Все через COM без CGO. Номера методов - по порядку в audioclient.h.
 package sysaudio
 
@@ -140,8 +141,11 @@ func (h *handler) forget() {
 	liveMu.Unlock()
 }
 
-// loopbackMode: 1 - все, кроме дерева процессов Zeno; 0 - только оно (для теста).
-var loopbackMode int32 = 1
+// Options - чей звук брать. PID == 0: все, кроме Zeno. Иначе только процесс
+// PID и его дети (игра, браузер с процессом звука и т.п.).
+type Options struct {
+	PID uint32
+}
 
 // ---------- захват ----------
 
@@ -154,7 +158,7 @@ type waveFormat struct {
 // Start начинает захват звука системы без звука Zeno. fn получает куски
 // float32 (кадры L R подряд) из потока захвата; копию можно хранить. stop
 // останавливает захват и ждет его конца.
-func Start(fn func([]float32)) (stop func(), err error) {
+func Start(o Options, fn func([]float32)) (stop func(), err error) {
 	if pActivate.Find() != nil {
 		return nil, ErrUnsupported
 	}
@@ -167,7 +171,7 @@ func Start(fn func([]float32)) (stop func(), err error) {
 		defer runtime.UnlockOSThread()
 		pCoInitializeEx.Call(0, 0) // COINIT_MULTITHREADED
 		defer pCoUninitialize.Call()
-		run(fn, quit, started)
+		run(o, fn, quit, started)
 	}()
 	if err := <-started; err != nil {
 		<-ended
@@ -180,8 +184,8 @@ func Start(fn func([]float32)) (stop func(), err error) {
 	}, nil
 }
 
-func run(fn func([]float32), quit <-chan struct{}, started chan<- error) {
-	client, err := activate()
+func run(o Options, fn func([]float32), quit <-chan struct{}, started chan<- error) {
+	client, err := activate(o)
 	if err != nil {
 		started <- err
 		return
@@ -249,12 +253,15 @@ func run(fn func([]float32), quit <-chan struct{}, started chan<- error) {
 }
 
 // activate получает IAudioClient виртуального устройства process loopback.
-func activate() (com, error) {
+func activate(o Options) (com, error) {
 	params := struct {
 		typ  int32 // AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
 		pid  uint32
-		mode int32 // PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
-	}{1, uint32(os.Getpid()), loopbackMode}
+		mode int32 // 0 - только дерево процесса, 1 - все, кроме него
+	}{1, uint32(os.Getpid()), 1}
+	if o.PID != 0 {
+		params.pid, params.mode = o.PID, 0
+	}
 	pv := struct { // PROPVARIANT с VT_BLOB
 		vt         uint16
 		r1, r2, r3 uint16

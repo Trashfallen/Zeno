@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"image/jpeg"
+	"sync"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // Frame - снимок источника для превью у себя во время своего захвата
@@ -57,4 +60,45 @@ func Frame(id string, maxW int) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// ProcessID - процесс, чей звук брать при трансляции окна (0 - экран или окно
+// пропало). У приложений Магазина окно рисует ApplicationFrameHost, а звук
+// играет процесс приложения - его окно CoreWindow лежит внутри рамки.
+func (s Source) ProcessID() uint32 {
+	if s.Kind != "window" || s.hwnd == 0 {
+		return 0
+	}
+	var pid uint32
+	pPID.Call(s.hwnd, uintptr(unsafe.Pointer(&pid)))
+	if className(s.hwnd) == "ApplicationFrameWindow" {
+		if c := frameChild(s.hwnd, pid); c != 0 {
+			return c
+		}
+	}
+	return pid
+}
+
+var (
+	fcMu    sync.Mutex
+	fcOwner uint32
+	fcFound uint32
+	fcCb    = windows.NewCallback(func(h, _ uintptr) uintptr {
+		var pid uint32
+		pPID.Call(h, uintptr(unsafe.Pointer(&pid)))
+		if pid != 0 && pid != fcOwner {
+			fcFound = pid
+			return 0
+		}
+		return 1
+	})
+)
+
+// frameChild - процесс дочернего окна с другим PID, чем у рамки.
+func frameChild(h uintptr, owner uint32) uint32 {
+	fcMu.Lock()
+	defer fcMu.Unlock()
+	fcOwner, fcFound = owner, 0
+	pEnumCW.Call(h, fcCb, 0)
+	return fcFound
 }

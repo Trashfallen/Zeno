@@ -20,5 +20,22 @@
       "box": "/i1h8MolbkqDJFz1P3+VIF50P1BDPOdr/wk91Xyg/Q/h0aoPy1xXALsmRa9YnjErrekvgynKAEAQn5XrzIms1sp/Rl5Khe+NhtVZKKN8DLA"
     }
   ],
-  "revoked": []
+  "revoked": [],
+  "relay": [
+    {
+      "login": "alpha",
+      "nonce": "fdn5l93P5NfU9DU+",
+      "box": "iHS/ykxu9ReipMdIlxSmfGk19Hch1RidLEZduLD7uh2z9HDrPAFAIkLm2nKjzv4UhypctNAivcZiEAjz67Lcv2W8pHgXnEQlD1a6bTQAoz/WVGHlPv3yK+Bvqe4WT0QFWUiLHBm5Ap9S4qb4"
+    },
+    {
+      "login": "bravo",
+      "nonce": "9bNRrTRh2nITDp5Y",
+      "box": "b9dW9V/7KXrYW2t5bAi2uncuJ0ELB2IjY7CRTnbuPUQaUlI8pBDeN+BLfjrfUIvKDKtciXgMkg1OlmDeBpxMrYKg6BfhZTFI4+kl+5LC3hlBbnNq53ibDrntHO/a61t3ERfIRcT5RqD6y9Cv"
+    },
+    {
+      "login": "charlie",
+      "nonce": "3Pf4yxPeojWZ8YkJ",
+      "box": "RlZXkBQjLywC94dcJSFTtLmJ50PT/4BF14HjdiEHtHE9WhzvHalNudDLDcfudTPrQVnZKyeg+YT23Z8NzmAR+JgJ2XWc3NYP9F5xv6tOdJnfu9KRhjf+OSOYu51+pH85Msi4n3rptPEC7UHL"
+    }
+  ]
 }

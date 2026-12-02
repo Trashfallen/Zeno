@@ -64,6 +64,9 @@ var crashFile *os.File
 // процесса: так ловится и паника, и исключение внутри чужого кода (драйвер
 // видеокарты, COM) - debug.SetCrashOutput второе не пишет. При следующем
 // запуске текст переносится в zeno.log (друг присылает один файл).
+// crashedLastRun - прошлый запуск упал: журнал уйдет на свой сервер сам
+var crashedLastRun bool
+
 func setupCrashLog(p Paths) {
 	name := filepath.Join(p.Logs, "crash.log")
 	if b, err := os.ReadFile(name); err == nil && len(b) > 0 {
@@ -75,6 +78,7 @@ func setupCrashLog(p Paths) {
 			what = "упал"
 		}
 		logf("Прошлый запуск %s:\n%s", what, b)
+		crashedLastRun = what == "упал"
 		_ = os.Rename(name, filepath.Join(p.Logs, "crash-"+time.Now().Format("20060102-150405")+".log"))
 		if old, _ := filepath.Glob(filepath.Join(p.Logs, "crash-*.log")); len(old) > 5 {
 			sort.Strings(old)
@@ -161,6 +165,7 @@ func main() {
 	app := &App{paths: paths, quitCh: make(chan struct{})}
 	app.cfg = loadConfig(paths.file("settings.json"))
 	app.profiles = newProfiles(paths.Profiles)
+	relayAccount = app.profiles.Current
 	app.updater = newUpdater()
 	app.window = newWindow(app)
 	app.ptt = newPTT(app)
@@ -174,6 +179,14 @@ func main() {
 		os.Exit(1)
 	}
 	app.server.Start()
+	if crashedLastRun {
+		go func() {
+			time.Sleep(30 * time.Second) // сеть и вход в аккаунт успевают подняться
+			if err := app.UploadLogs("crash"); err != nil {
+				logf("Журнал падения не отправлен: %v", err)
+			}
+		}()
+	}
 	writeInstance(paths, app.server.Port(), app.server.token)
 	if exe := exePath(); appVersion != "dev" && exe != "" && os.Getenv("ZENO_HOME") == "" {
 		go ensureStartMenu(exe)
