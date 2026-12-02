@@ -132,6 +132,15 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 403, M{"error": "нет доступа"})
 		return
 	}
+	// потоковые и двоичные ответы - мимо JSON
+	switch strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/"), "/") {
+	case "sysaudio/stream":
+		s.sysAudioStream(w, r)
+		return
+	case "screen/frame":
+		s.screenFrame(w, r)
+		return
+	}
 	body := M{}
 	if r.Method == http.MethodPost {
 		b, err := io.ReadAll(io.LimitReader(r.Body, maxBody))

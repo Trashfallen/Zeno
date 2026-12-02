@@ -6,6 +6,7 @@ package screenpick
 
 import (
 	"errors"
+	"fmt"
 	"syscall"
 	"unsafe"
 
@@ -222,4 +223,20 @@ func (e element) toggleOn() bool {
 		p.call(3)
 	}
 	return true
+}
+
+// toggleOn2 - то же, что toggleOn, но с отчетом для журнала (проба).
+func (e element) toggleOn2() string {
+	p, err := e.pattern(patToggle, &iidTogglePattern)
+	if err != nil {
+		return "нет переключателя"
+	}
+	defer p.release()
+	st := int32(-1)
+	r := p.call(4, uintptr(unsafe.Pointer(&st)))
+	if st != 1 {
+		r2 := p.call(3)
+		return fmt.Sprintf("было %d (hr %x), нажат (hr %x)", st, r, r2)
+	}
+	return "уже включен"
 }

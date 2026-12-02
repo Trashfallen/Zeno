@@ -20,7 +20,9 @@ var (
 	pEndPaint   = user32.NewProc("EndPaint")
 	pUpdateWin  = user32.NewProc("UpdateWindow")
 	pShowWin    = user32.NewProc("ShowWindow")
-	pPeekMsg    = user32.NewProc("PeekMessageW")
+	pGetMsg     = user32.NewProc("GetMessageW")
+	pPostMsg    = user32.NewProc("PostMessageW")
+	pPostQuit   = user32.NewProc("PostQuitMessage")
 	pTransMsg   = user32.NewProc("TranslateMessage")
 	pDispMsg    = user32.NewProc("DispatchMessageW")
 	pClientRect = user32.NewProc("GetClientRect")
@@ -36,15 +38,35 @@ var (
 // жмет «Поделиться». ready вызывается, как только окно накрыто - тогда пора
 // звать getDisplayMedia. done закрывается, когда getDisplayMedia в странице
 // завершился (успешно или нет). Блокирует до конца, звать в отдельной горутине.
+//
+// Шторка живет в своем потоке со своим циклом сообщений, а UI Automation - в
+// другом. Поток в вызове COM сообщения не разбирает: пока шторка была в нем же,
+// Chromium после переключателя звука ждал ответа шторки, а мы - ответа Chromium,
+// и висли оба (0.8.2, «Весь экран»). Если UI Automation все равно не ответит,
+// шторка убирается по сроку, а родной диалог остается пользователю.
 func Pick(host uintptr, src Source, done <-chan struct{}, ready func()) error {
 	pickMu.Lock()
 	defer pickMu.Unlock()
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
 
 	cv := newCover(host)
 	ready()
 	defer cv.close()
+
+	res := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		res <- pickLoop(host, src, done)
+	}()
+	select {
+	case err := <-res:
+		return err
+	case <-time.After(10 * time.Second):
+		return errors.New("UI Automation не отвечает, " + ErrTimeout.Error())
+	}
+}
+
+func pickLoop(host uintptr, src Source, done <-chan struct{}) error {
 	u, free, err := newUIA()
 	if err != nil {
 		return err
@@ -54,7 +76,6 @@ func Pick(host uintptr, src Source, done <-chan struct{}, ready func()) error {
 	content := contentWindow(host)
 	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
-		pump()
 		select {
 		case <-done:
 			return nil // страница уже получила ответ: отказ или ошибка
@@ -65,17 +86,11 @@ func Pick(host uintptr, src Source, done <-chan struct{}, ready func()) error {
 			Debug("окно содержимого %x", content)
 		} else if u.tryPick(content, src) {
 			// диалог закрывается не мгновенно - снимок держим, пока страница не получит поток
-			wait := time.After(1500 * time.Millisecond)
-			for {
-				pump()
-				select {
-				case <-done:
-					return nil
-				case <-wait:
-					return nil
-				case <-time.After(30 * time.Millisecond):
-				}
+			select {
+			case <-done:
+			case <-time.After(1500 * time.Millisecond):
 			}
+			return nil
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
@@ -112,7 +127,8 @@ func (u *uia) tryPick(content uintptr, src Source) bool {
 					break
 				}
 			}
-			_ = t.selectItem()
+			err := t.selectItem()
+			Debug("вкладка %q: %v (из %d)", t.name(), err, len(tabs))
 		}
 		releaseAll(tabs)
 	}
@@ -142,6 +158,9 @@ func (u *uia) tryPick(content uintptr, src Source) bool {
 			}
 		}
 	}
+	if target.ok() {
+		Debug("источник %q (%d из %d)", target.name(), src.nth, len(items))
+	}
 	if !target.ok() || target.invoke() != nil {
 		Debug("источник не найден или не нажат: %v", target.ok())
 		return false
@@ -153,7 +172,7 @@ func (u *uia) tryPick(content uintptr, src Source) bool {
 			tg, err := root.findFirst(treeDescendants, c)
 			c.release()
 			if err == nil {
-				tg.toggleOn()
+				Debug("звук %s: %s", cls, tg.toggleOn2())
 				tg.release()
 				break
 			}
@@ -187,7 +206,9 @@ func (u *uia) tryPick(content uintptr, src Source) bool {
 		Debug("кнопка: %v, доступна: %v", share.ok(), share.ok() && share.enabled())
 		return false
 	}
-	return share.invoke() == nil
+	err = share.invoke()
+	Debug("жму %q: %v", share.name(), err)
+	return err == nil
 }
 
 // dialogRoot ищет окно диалога Chromium: RootView с типом «окно» среди детей
@@ -269,22 +290,14 @@ func contentWindow(host uintptr) uintptr {
 	return cwFound
 }
 
-func pump() {
-	var msg [48]byte
-	for {
-		if r, _, _ := pPeekMsg.Call(uintptr(unsafe.Pointer(&msg[0])), 0, 0, 0, 1); r == 0 { // PM_REMOVE
-			return
-		}
-		pTransMsg.Call(uintptr(unsafe.Pointer(&msg[0])))
-		pDispMsg.Call(uintptr(unsafe.Pointer(&msg[0])))
-	}
-}
-
 // ---------- шторка: снимок окна поверх него, пока идет выбор ----------
 
 type cover struct {
 	h, dc, bmp uintptr
+	gone       chan struct{} // поток шторки закончился
 }
+
+const wmCoverClose = 0x8001 // WM_APP+1: убрать шторку
 
 var (
 	coverOnce  sync.Once
@@ -310,6 +323,12 @@ var (
 			return 1
 		case 0x0021: // WM_MOUSEACTIVATE
 			return 3 // MA_NOACTIVATE
+		case wmCoverClose:
+			pDestroyWin.Call(h)
+			return 0
+		case 0x0002: // WM_DESTROY
+			pPostQuit.Call(0)
+			return 0
 		}
 		r, _, _ := pDefProc.Call(h, msg, wp, lp)
 		return r
@@ -317,12 +336,44 @@ var (
 )
 
 // newCover снимает клиентскую часть окна с экрана и кладет снимок поверх
-// окна. Не вышло - возвращает пустую шторку, диалог тогда просто мелькнет.
+// окна. Окно шторки создается в отдельном потоке, который только разбирает
+// его сообщения. Не вышло - пустая шторка, диалог тогда просто мелькнет.
 func newCover(host uintptr) *cover {
-	cv := &cover{}
+	cv := &cover{gone: make(chan struct{})}
+	made := make(chan struct{})
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		defer close(cv.gone)
+		cv.create(host)
+		close(made)
+		if cv.h != 0 {
+			var msg [48]byte
+			for {
+				r, _, _ := pGetMsg.Call(uintptr(unsafe.Pointer(&msg[0])), 0, 0, 0)
+				if int32(r) <= 0 { // WM_QUIT или ошибка
+					break
+				}
+				pTransMsg.Call(uintptr(unsafe.Pointer(&msg[0])))
+				pDispMsg.Call(uintptr(unsafe.Pointer(&msg[0])))
+			}
+		}
+		if cv.dc != 0 {
+			pDelDC.Call(cv.dc)
+		}
+		if cv.bmp != 0 {
+			pDelObj.Call(cv.bmp)
+		}
+		coverDC = 0
+	}()
+	<-made
+	return cv
+}
+
+func (cv *cover) create(host uintptr) {
 	var rc rect
 	if r, _, _ := pClientRect.Call(host, uintptr(unsafe.Pointer(&rc))); r == 0 || rc.w() <= 0 || rc.h() <= 0 {
-		return cv
+		return
 	}
 	var pt struct{ X, Y int32 }
 	pClientToSc.Call(host, uintptr(unsafe.Pointer(&pt)))
@@ -342,7 +393,7 @@ func newCover(host uintptr) *cover {
 	})
 	screen, _, _ := pGetDC.Call(0)
 	if screen == 0 {
-		return cv
+		return
 	}
 	cv.dc, _, _ = pMemDC.Call(screen)
 	cv.bmp, _, _ = pMemBmp.Call(screen, uintptr(rc.w()), uintptr(rc.h()))
@@ -358,19 +409,15 @@ func newCover(host uintptr) *cover {
 		pShowWin.Call(cv.h, 4) // SW_SHOWNOACTIVATE
 		pUpdateWin.Call(cv.h)
 	}
-	return cv
 }
 
+// close убирает шторку и ждет ее поток (не дольше 2 с).
 func (cv *cover) close() {
 	if cv.h != 0 {
-		pDestroyWin.Call(cv.h)
+		pPostMsg.Call(cv.h, wmCoverClose, 0, 0)
 	}
-	if cv.dc != 0 {
-		pDelDC.Call(cv.dc)
+	select {
+	case <-cv.gone:
+	case <-time.After(2 * time.Second):
 	}
-	if cv.bmp != 0 {
-		pDelObj.Call(cv.bmp)
-	}
-	coverDC = 0
-	pump()
 }

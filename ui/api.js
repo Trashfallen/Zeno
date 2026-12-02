@@ -19,6 +19,11 @@ export async function api(path, body) {
   return data;
 }
 
+// apiRaw - запрос без JSON (поток звука, картинка): ответ как есть
+export function apiRaw(path, opt = {}) {
+  return fetch("/api/" + path, { ...opt, headers: { ...(opt.headers || {}), "X-Token": TOKEN } });
+}
+
 export const $ = (sel, root = document) => root.querySelector(sel);
 export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 

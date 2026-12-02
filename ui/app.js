@@ -1,6 +1,6 @@
 // Zeno: интерфейс. Вход, друзья, чат, звонок, трансляция экрана, настройки.
 
-import { api, $, $$, h, esc, copyText, readClipboard, icon, avatar, hhmm, dayLabel, duration } from "./api.js";
+import { api, apiRaw, $, $$, h, esc, copyText, readClipboard, icon, avatar, hhmm, dayLabel, duration } from "./api.js";
 import { Mic, LevelWatcher, Playback, Sfx, VOICE_DEFAULTS, supportsVoiceIsolation } from "./voice.js";
 import { Peer, SLOTS, DEFAULT_STUN, SCREEN_PRESETS, isOldDefaultStun, gathered } from "./peer.js";
 
@@ -1730,7 +1730,8 @@ async function resumeCall() {
     S.native = false;
     if (c.resumeNative && S.nativeId) S.native = await startNative(S.nativeId).catch(() => false);
     c.resumeNative = false;
-    if (S.screen && !S.native) await p.setTrack("screen", S.screen.getVideoTracks()[0]).catch(() => {});
+    if (S.screen && !S.native && S.screenOwn) await beginScreen(S.nativeId, true).catch(() => {});
+    else if (S.screen && !S.native) await p.setTrack("screen", S.screen.getVideoTracks()[0]).catch(() => {});
     await applyScreenAudio().catch(() => {});
   }
   attachRemote(c.id);
@@ -2055,42 +2056,57 @@ function openScreenPicker() {
 
 const nextFrame = () => new Promise((r) => requestAnimationFrame(() => r()));
 
-async function beginScreen(id) {
+// beginScreen(id, viaBrowser): viaBrowser - только браузерный захват (свой
+// захват не пошел, а картинку другу теперь шлет браузер)
+async function beginScreen(id, viaBrowser) {
   if (!S.call || S.call.state !== "active") return;
   const pr = SCREEN_PRESETS[S.media.screenPreset] || SCREEN_PRESETS["1080p60"];
-  // свой захват: картинку другу шлет программа, а поток браузера нужен только
-  // для звука системы и маленького превью у себя - ему хватит 10 к/с
-  let wantNative = !!id && S.media.captureMode !== "browser";
-  if (id) {
-    // свое окно уже закрыто - ждем пару кадров, чтобы на снимке его не было
-    await nextFrame();
-    await nextFrame();
-    try { await api("screen/pick", { id }); } catch (e) { toast(e.message, "err"); id = null; wantNative = false; }
-  }
-  let stream;
-  try {
-    // звук берем всегда: отправлять его или нет, решает галочка, без перезапуска трансляции
-    const fps = wantNative ? PREVIEW_FPS : pr.fps;
-    stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { width: { max: pr.w }, height: { max: pr.h }, frameRate: { ideal: fps, max: fps } },
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false, restrictOwnAudio: true },
-      systemAudio: "include",
-      selfBrowserSurface: "exclude",
-      surfaceSwitching: "include",
-      monitorTypeSurfaces: "include",
+  let wantNative = !!id && S.media.captureMode !== "browser" && !viaBrowser;
+  let stream = null;
+  let own = null;
+  if (wantNative) {
+    // свой захват: картинку другу шлет программа, звук системы и превью у себя -
+    // тоже она, поэтому браузерный захват и его родной диалог не нужны
+    own = await ownScreenStream(id).catch((e) => {
+      api("peer/state", { friend: S.call ? S.call.id : "", state: "трансляция: звук системы без браузера не пошел (" + e.message + "), беру браузерный захват" }).catch(() => {});
+      return null;
     });
-  } catch (e) {
-    if (e.name !== "NotAllowedError" && e.name !== "AbortError") fail(new Error("Не удалось начать трансляцию: " + e.message));
-    return;
-  } finally {
-    if (id) api("screen/picked").catch(() => {});
+    if (own) stream = own.stream;
+  }
+  if (!stream) {
+    if (id) {
+      // свое окно уже закрыто - ждем пару кадров, чтобы на снимке его не было
+      await nextFrame();
+      await nextFrame();
+      try { await api("screen/pick", { id }); } catch (e) { toast(e.message, "err"); id = null; wantNative = false; }
+    }
+    try {
+      // звук берем всегда: отправлять его или нет, решает галочка, без перезапуска трансляции.
+      // При своем захвате поток браузера нужен только для звука и превью - хватит 10 к/с
+      const fps = wantNative ? PREVIEW_FPS : pr.fps;
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { width: { max: pr.w }, height: { max: pr.h }, frameRate: { ideal: fps, max: fps } },
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false, restrictOwnAudio: true },
+        systemAudio: "include",
+        selfBrowserSurface: "exclude",
+        surfaceSwitching: "include",
+        monitorTypeSurfaces: "include",
+      });
+    } catch (e) {
+      if (e.name !== "NotAllowedError" && e.name !== "AbortError") fail(new Error("Не удалось начать трансляцию: " + e.message));
+      return;
+    } finally {
+      if (id) api("screen/picked").catch(() => {});
+    }
   }
   if (!S.call) {
+    if (own) own.stop();
     stream.getTracks().forEach((t) => t.stop());
     return;
   }
   stopScreen(true);
   S.screen = stream;
+  S.screenOwn = own;
   const v = stream.getVideoTracks()[0];
   v.onended = () => stopScreen();
   const p = peerOf(S.call.id);
@@ -2102,6 +2118,8 @@ async function beginScreen(id) {
       return false;
     });
     if (!S.screen) return; // трансляцию остановили, пока договаривались
+    // своя картинка у нас - только превью, другу ее не отправить: нужен браузерный захват
+    if (!S.native && own) return beginScreen(id, true);
   }
   if (!S.native) await p.setTrack("screen", v);
   await applyScreenAudio();
@@ -2110,6 +2128,94 @@ async function beginScreen(id) {
   sfx.play("stream");
   sendState();
   renderAll();
+}
+
+// ownScreenStream - поток для своего захвата без браузера: звук системы от
+// программы (WASAPI без звука Zeno, ворклет sysaudio) и превью из снимков
+// экрана на холсте. stop() обрывает оба.
+async function ownScreenStream(id) {
+  const ac = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+  const ctl = new AbortController();
+  let stopped = false;
+  let timer = 0;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    clearTimeout(timer);
+    ctl.abort();
+    ac.close().catch(() => {});
+  };
+  try {
+    await ac.audioWorklet.addModule("sysaudio-worklet.js");
+    const node = new AudioWorkletNode(ac, "sysaudio", { numberOfInputs: 0, outputChannelCount: [2] });
+    const dst = ac.createMediaStreamDestination();
+    dst.channelCount = 2;
+    node.connect(dst);
+    await ac.resume().catch(() => {});
+    const r = await apiRaw("sysaudio/stream", { signal: ctl.signal });
+    if (!r.ok) throw new Error(((await r.json().catch(() => null)) || {}).error || "HTTP " + r.status);
+    (async () => {
+      const rd = r.body.getReader();
+      let rest = new Uint8Array(0);
+      try {
+        for (;;) {
+          const { value, done } = await rd.read();
+          if (done || stopped) break;
+          let b = value;
+          if (rest.length) {
+            b = new Uint8Array(rest.length + value.length);
+            b.set(rest);
+            b.set(value, rest.length);
+          }
+          const whole = b.length - (b.length % 8); // целые кадры: 2 канала по 4 байта
+          rest = b.slice(whole);
+          if (!whole) continue;
+          const f = new Float32Array(b.slice(0, whole).buffer);
+          node.port.postMessage(f, [f.buffer]);
+        }
+      } catch (e) { /* оборвали */ }
+    })();
+
+    // превью у себя: снимки источника на холсте, размер - по первому снимку
+    const W = 960;
+    const canvas = document.createElement("canvas");
+    canvas.width = W;
+    canvas.height = Math.round((W * 9) / 16);
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    // снимок экрана стоит ~20 мс процессора - 5 к/с и ни одного, пока окно свернуто
+    const fps = 5;
+    const track = canvas.captureStream(fps).getVideoTracks()[0];
+    const frame = async () => {
+      if (stopped) return;
+      const t0 = performance.now();
+      if (document.hidden) {
+        timer = setTimeout(frame, 500);
+        return;
+      }
+      try {
+        const res = await apiRaw("screen/frame?id=" + encodeURIComponent(id) + "&w=" + W, { signal: ctl.signal });
+        if (res.ok) {
+          const bmp = await createImageBitmap(await res.blob());
+          if (!stopped) {
+            if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+              canvas.width = bmp.width;
+              canvas.height = bmp.height;
+            }
+            ctx.drawImage(bmp, 0, 0);
+          }
+          bmp.close();
+        }
+      } catch (e) { /* пропускаем кадр */ }
+      if (!stopped) timer = setTimeout(frame, Math.max(0, 1000 / fps - (performance.now() - t0)));
+    };
+    await frame();
+    return { stream: new MediaStream([track, dst.stream.getAudioTracks()[0]]), stop };
+  } catch (e) {
+    stop();
+    throw e;
+  }
 }
 
 // ---------- свой захват через видеокарту ----------
@@ -2190,8 +2296,13 @@ async function restartNative(why) {
     }
     S.native = ok;
     if (!ok) {
-      await p.setTrack("screen", S.screen.getVideoTracks()[0]).catch(() => {});
       toast("Захват через видеокарту сбоит - транслирую через браузер", "err");
+      // без браузерного захвата у нас только превью - берем браузерный
+      if (S.screenOwn) {
+        await beginScreen(S.nativeId, true).catch(fail);
+        return;
+      }
+      await p.setTrack("screen", S.screen.getVideoTracks()[0]).catch(() => {});
     }
     await tuneScreen().catch(() => {});
   } finally {
@@ -2982,6 +3093,8 @@ async function tuneScreen(keepStep) {
 function stopScreen(silent) {
   if (!S.screen) return;
   stopNative();
+  if (S.screenOwn) S.screenOwn.stop();
+  S.screenOwn = null;
   S.screen.getTracks().forEach((t) => t.stop());
   S.screen = null;
   api("capturebar", { active: false }).catch(() => {});

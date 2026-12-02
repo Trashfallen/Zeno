@@ -7,11 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"os"
+	"strconv"
 	"sync"
 	"time"
+	"unsafe"
 
 	"zeno/internal/nativecap"
 	"zeno/internal/screenpick"
+	"zeno/internal/sysaudio"
 )
 
 type screenPicker struct {
@@ -25,7 +30,12 @@ func init() {
 	// шаги повторяются каждые 40 мс, пока диалога нет - пишем только смену шага
 	var mu sync.Mutex
 	last := ""
+	trace := os.Getenv("ZENO_PICK_TRACE") != ""
 	screenpick.Debug = func(f string, a ...any) {
+		if trace {
+			logf("Выбор экрана [%s]: %s", time.Now().Format("05.000"), fmt.Sprintf(f, a...))
+			return
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		if s := fmt.Sprintf(f, a...); s != last {
@@ -208,4 +218,64 @@ func (a *App) ScreenPicked() {
 		close(p.done)
 		p.done = nil
 	}
+}
+
+// ---------- трансляция без браузерного захвата ----------
+// При своем захвате картинку другу шлет nativecap. Звук системы (без звука
+// Zeno) и превью у себя страница берет здесь, поэтому getDisplayMedia и
+// родной диалог браузера не нужны.
+
+// sysAudioStream отдает звук системы потоком: float32, 2 канала, 48 кГц,
+// кадры подряд. Захват идет, пока страница держит запрос.
+func (s *Server) sysAudioStream(w http.ResponseWriter, r *http.Request) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, 500, M{"error": "поток не поддерживается"})
+		return
+	}
+	ch := make(chan []float32, 64)
+	stop, err := sysaudio.Start(func(b []float32) {
+		select {
+		case ch <- b:
+		default: // страница не успевает - кусок теряем, задержка не копится
+		}
+	})
+	if err != nil {
+		logf("Звук системы: %v", err)
+		writeJSON(w, 500, M{"error": err.Error()})
+		return
+	}
+	defer stop()
+	logf("Звук системы: захват начат")
+	defer logf("Звук системы: захват остановлен")
+	h := w.Header()
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Cache-Control", "no-store")
+	w.WriteHeader(200)
+	fl.Flush()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case b := <-ch:
+			if _, err := w.Write(unsafe.Slice((*byte)(unsafe.Pointer(&b[0])), len(b)*4)); err != nil {
+				return
+			}
+			fl.Flush()
+		}
+	}
+}
+
+// screenFrame - JPEG-снимок источника для превью (?id=...&w=ширина).
+func (s *Server) screenFrame(w http.ResponseWriter, r *http.Request) {
+	mw, _ := strconv.Atoi(r.URL.Query().Get("w"))
+	b, err := screenpick.Frame(r.URL.Query().Get("id"), mw)
+	if err != nil {
+		writeJSON(w, 404, M{"error": err.Error()})
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "image/jpeg")
+	h.Set("Cache-Control", "no-store")
+	_, _ = w.Write(b)
 }

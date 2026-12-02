@@ -151,7 +151,12 @@ func main() {
 	setupLogging(paths)
 	logf("%s %s запускается", appName, appVersion)
 	setupCrashLog(paths)
-	os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", browserArgs)
+	args := browserArgs
+	// порт DevTools - только для тестовых копий (ZENO_HOME), чтобы гонять страницу скриптом
+	if p := os.Getenv("ZENO_DEVTOOLS_PORT"); p != "" && os.Getenv("ZENO_HOME") != "" {
+		args += " --remote-debugging-port=" + p
+	}
+	os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args)
 
 	app := &App{paths: paths, quitCh: make(chan struct{})}
 	app.cfg = loadConfig(paths.file("settings.json"))
