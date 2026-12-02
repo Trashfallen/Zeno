@@ -95,6 +95,7 @@ func (au *Auto) Start(acc *Account) {
 	au.mu.Lock()
 	au.ts = ts
 	au.mu.Unlock()
+	au.attachMail()
 }
 
 func (au *Auto) topics() []string {
@@ -148,6 +149,7 @@ func (au *Auto) Sync() {
 	for _, t := range ts {
 		t.SetTopics(topics)
 	}
+	au.attachMail()
 }
 
 func (au *Auto) onMessage(topic string, data []byte) {

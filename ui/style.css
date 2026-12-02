@@ -327,6 +327,7 @@ input, textarea, select { font: inherit; color: var(--text); }
 .msg .text a:hover { text-decoration: underline; }
 .msg .state { position: absolute; right: 16px; top: 4px; color: var(--faint); }
 .msg .state.sending { opacity: .5; }
+.msg .state.mail { color: #f0b232; } /* ждет друга на своем сервере */
 .msg.system .text { color: var(--muted); font-size: 14px; }
 .msg.system .sys-ico { position: absolute; left: 28px; top: 4px; color: var(--green); }
 

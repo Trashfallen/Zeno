@@ -342,7 +342,14 @@ func (s *Server) route(path string, body M) (any, error) {
 		if ms <= 0 || ms > 30000 {
 			ms = 25000
 		}
-		return M{"events": app.auto.Poll(time.Duration(ms) * time.Millisecond), "online": app.auto.Online()}, nil
+		return M{"events": app.auto.Poll(time.Duration(ms) * time.Millisecond), "online": app.auto.Online(), "mail": app.auto.MailReady()}, nil
+	case "mail/send":
+		var m Message
+		b, _ := json.Marshal(body["msg"])
+		if err := json.Unmarshal(b, &m); err != nil {
+			return nil, errors.New("кривое сообщение")
+		}
+		return nil, app.auto.MailSend(str(body, "to"), m)
 	case "auto/send":
 		reply, _ := body["reply"].(bool)
 		return nil, app.auto.Send(str(body, "to"), str(body, "kind"), str(body, "data"), reply)

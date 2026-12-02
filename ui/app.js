@@ -498,10 +498,12 @@ function renderDM() {
     $("#lbText").innerHTML = txt;
   }
 
+  // друг не в сети, но свой сервер на связи - сообщение ляжет в его почтовый ящик
+  const mail = !on && S.mailReady;
   const input = $("#input");
-  input.disabled = !on;
-  input.placeholder = on ? `Написать @${f.nick}` : "Сообщения отправляются, когда вы соединены";
-  $("#sendBtn").disabled = !on;
+  input.disabled = !on && !mail;
+  input.placeholder = on ? `Написать @${f.nick}` : mail ? `${f.nick} не в сети - сообщение дождется его на сервере` : "Сообщения отправляются, когда вы соединены";
+  $("#sendBtn").disabled = !on && !mail;
   renderTyping();
   renderMessages(id);
   renderStage();
@@ -553,8 +555,8 @@ function renderMessages(id, force) {
     if (m.text) el.append(h("div", { class: "text", html: linkify(m.text) }));
     if (m.file) el.append(fileView(m));
     if (m.from === S.me.id && m.status) {
-      el.append(h("span", { class: "state " + m.status, title: m.status === "delivered" ? "Доставлено" : "Отправляется",
-        html: icon(m.status === "delivered" ? "checks" : "check", 16) }));
+      const title = { delivered: "Доставлено", mail: "Ждет друга на сервере: дойдет, когда он запустит Zeno" }[m.status] || "Отправляется";
+      el.append(h("span", { class: "state " + m.status, title, html: icon(m.status === "delivered" ? "checks" : "check", 16) }));
     }
     out.push(el);
     prev = m;
@@ -611,7 +613,7 @@ function sendMessage() {
   const p = peerOf(id);
   const text = input.value.trim();
   if (!text) return;
-  if (!p || !p.connected) return toast("Нет соединения с другом", "err");
+  if (!p || !p.connected) return S.mailReady ? sendMail(id, text) : toast("Нет соединения с другом", "err");
   const m = { id: crypto.randomUUID(), from: S.me.id, ts: Date.now(), text: text.slice(0, 4000) };
   if (!p.send({ k: "msg", id: m.id, ts: m.ts, text: m.text })) return toast("Сообщение не ушло - соединение оборвалось", "err");
   lastTypingSent = 0;
@@ -619,6 +621,39 @@ function sendMessage() {
   input.value = "";
   autosize();
   api("history/add", { friend: id, msg: m }).catch(fail);
+}
+
+// sendMail - друг не в сети: сообщение ложится в его почтовый ящик на своем
+// сервере и дойдет, когда он запустит Zeno (там его подтвердят - «доставлено»)
+async function sendMail(id, text) {
+  const m = { id: crypto.randomUUID(), from: S.me.id, ts: Date.now(), text: text.slice(0, 4000) };
+  try {
+    await api("mail/send", { to: id, msg: m });
+  } catch (e) {
+    return toast(e.message, "err");
+  }
+  pushMsg(id, { ...m, status: "mail" });
+  input.value = "";
+  autosize();
+  api("history/add", { friend: id, msg: m }).catch(fail);
+}
+
+// incomingMsg - новое сообщение от друга: в ленту, счетчик, звук, уведомление
+function incomingMsg(id, msg) {
+  const f = fr(id);
+  S.typing.delete(id);
+  pushMsg(id, msg);
+  const looking = document.hasFocus() && S.view === "dm" && S.sel === id;
+  if (!looking) {
+    S.unread.set(id, (S.unread.get(id) || 0) + 1);
+    if (S.media.sounds) api("sound", { name: "message" }).catch(() => sfx.play("message"));
+    if (S.media.notifyMessages && f) {
+      api("notify", { title: f.nick, text: msg.text }).catch(() => {});
+      api("attention", { show: false }).catch(() => {});
+    }
+    renderSide();
+  }
+  renderTyping();
 }
 
 // ---------- файлы и картинки ----------
@@ -1148,20 +1183,8 @@ async function onPeerMessage(id, m) {
       p.send({ k: "ack", id: m.id });
       if (typeof m.id !== "string" || list.some((x) => x.id === m.id)) break;
       const msg = { id: m.id, from: id, ts: Math.min(Number(m.ts) || Date.now(), Date.now()), text: String(m.text || "").slice(0, 4000) };
-      S.typing.delete(id);
-      pushMsg(id, msg);
       api("history/add", { friend: id, msg }).catch(fail);
-      const looking = document.hasFocus() && S.view === "dm" && S.sel === id;
-      if (!looking) {
-        S.unread.set(id, (S.unread.get(id) || 0) + 1);
-        if (S.media.sounds) api("sound", { name: "message" }).catch(() => sfx.play("message"));
-        if (S.media.notifyMessages) {
-          api("notify", { title: f.nick, text: msg.text }).catch(() => {});
-          api("attention", { show: false }).catch(() => {});
-        }
-        renderSide();
-      }
-      renderTyping();
+      incomingMsg(id, msg);
       break;
     }
     case "ack": {
@@ -1304,6 +1327,21 @@ async function onAuto(ev) {
   if (ev.kind === "broker") return autoHelloAll();
   const id = ev.from;
   if (!fr(id)) return;
+  if (ev.kind === "mail") {
+    // письмо из почтового ящика: программа уже записала его в историю
+    let m;
+    try { m = JSON.parse(ev.data || "{}"); } catch (e) { return; }
+    if (typeof m.id !== "string" || (S.msgs.get(id) || []).some((x) => x.id === m.id)) return;
+    return incomingMsg(id, { id: m.id, from: id, ts: Math.min(Number(m.ts) || Date.now(), Date.now()), text: String(m.text || "").slice(0, 4000) });
+  }
+  if (ev.kind === "mail-ack") {
+    const x = (S.msgs.get(id) || []).find((y) => y.id === ev.data);
+    if (x) {
+      x.status = "delivered";
+      renderMessages(id);
+    }
+    return;
+  }
   const p = getPeer(id);
   if (ev.kind.startsWith("ice-")) return p.onSignal(ev.kind, ev.data || "{}");
   if (ev.kind === "hello") {
@@ -1355,6 +1393,10 @@ async function autoLoop() {
     }
     // первые 15 с серверы еще подключаются - «нет связи» не показываем
     const online = r.online === 0 && Date.now() - autoStartedAt < 15000 ? null : r.online;
+    if (!!r.mail !== !!S.mailReady) {
+      S.mailReady = !!r.mail;
+      renderAll();
+    }
     if (online !== S.netOnline) {
       const was = S.netOnline;
       S.netOnline = online;

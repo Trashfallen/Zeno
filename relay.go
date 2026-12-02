@@ -105,9 +105,12 @@ type relayT struct {
 	onReady        func(transport)
 	onMsg          func(string, []byte)
 
+	onMail func(box, id string, data []byte) // письмо из почтового ящика
+
 	mu     sync.Mutex
 	conn   *websocket.Conn
 	topics []string
+	boxes  []string // свои почтовые ящики: забираем при каждом подключении
 	ready  atomic.Bool
 	wmu    sync.Mutex
 	stop   chan struct{}
@@ -120,6 +123,8 @@ type relayFrame struct {
 	T      string   `json:"t,omitempty"`
 	D      []byte   `json:"d,omitempty"`
 	R      bool     `json:"r,omitempty"`
+	M      string   `json:"m,omitempty"`   // id письма
+	IDs    []string `json:"ids,omitempty"` // подтвержденные письма
 }
 
 func dialRelay(raw string, onReady func(transport), onMsg func(string, []byte)) *relayT {
@@ -186,6 +191,7 @@ func (r *relayT) session() error {
 	r.mu.Lock()
 	r.conn = conn
 	topics := append([]string(nil), r.topics...)
+	boxes := append([]string(nil), r.boxes...)
 	r.mu.Unlock()
 	defer func() {
 		r.ready.Store(false)
@@ -204,6 +210,11 @@ func (r *relayT) session() error {
 	})
 	if err := r.write(conn, relayFrame{Op: "sub", Topics: topics}); err != nil {
 		return err
+	}
+	for _, b := range boxes {
+		if err := r.write(conn, relayFrame{Op: "fetch", T: b}); err != nil {
+			return err
+		}
 	}
 	r.ready.Store(true)
 	if r.onReady != nil {
@@ -230,9 +241,16 @@ func (r *relayT) session() error {
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		var f relayFrame
-		if json.Unmarshal(b, &f) == nil && f.T != "" && len(f.D) > 0 {
-			r.onMsg(f.T, f.D)
+		if json.Unmarshal(b, &f) != nil || f.T == "" || len(f.D) == 0 {
+			continue
 		}
+		if f.M != "" {
+			if r.onMail != nil {
+				r.onMail(f.T, f.M, f.D)
+			}
+			continue
+		}
+		r.onMsg(f.T, f.D)
 	}
 }
 
@@ -266,6 +284,33 @@ func (r *relayT) Publish(topic string, payload []byte, retain bool) error {
 }
 
 func (r *relayT) Clear(topic string) { _ = r.send(relayFrame{Op: "clear", T: topic}) }
+
+// ---------- почтовый ящик (сообщения другу не в сети) ----------
+
+// SetMailBoxes - свои ящики: забираются сейчас и при каждом переподключении,
+// новые письма в них сервер присылает сразу.
+func (r *relayT) SetMailBoxes(boxes []string) {
+	r.mu.Lock()
+	old := map[string]bool{}
+	for _, b := range r.boxes {
+		old[b] = true
+	}
+	r.boxes = append([]string(nil), boxes...)
+	r.mu.Unlock()
+	for _, b := range boxes {
+		if !old[b] {
+			_ = r.send(relayFrame{Op: "fetch", T: b})
+		}
+	}
+}
+
+func (r *relayT) MailPut(box, id string, data []byte) error {
+	return r.send(relayFrame{Op: "put", T: box, M: id, D: data})
+}
+
+func (r *relayT) MailAck(box string, ids ...string) {
+	_ = r.send(relayFrame{Op: "ack", T: box, IDs: ids})
+}
 
 func (r *relayT) Close() { r.once.Do(func() { close(r.stop) }) }
 
