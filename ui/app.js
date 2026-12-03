@@ -1893,6 +1893,7 @@ async function resumeCall() {
   if (S.screen) {
     S.native = false;
     if (c.resumeNative && S.nativeId) S.native = await startNative(S.nativeId).catch(() => false);
+    if (S.native) attachLocalPreview();
     c.resumeNative = false;
     if (S.screen && !S.native && S.screenOwn) await beginScreen(S.nativeId, true).catch(() => {});
     else if (S.screen && !S.native) await p.setTrack("screen", S.screen.getVideoTracks()[0]).catch(() => {});
@@ -2105,7 +2106,9 @@ function openScreenPicker() {
   const grid = h("div", { class: "sp-grid" }, h("div", { class: "sp-empty" }, h("i", { class: "spinner" }), "Ищу окна и экраны…"));
   const tabBtn = (k, label) => h("button", { class: "sp-tab", "data-k": k, onclick: () => { tab = k; paint(); } }, label, h("span", { class: "sp-count" }));
   const tabs = h("div", { class: "sp-tabs" }, tabBtn("window", "Приложения"), tabBtn("screen", "Экраны"));
-  const go = h("button", { class: "btn primary sp-go", disabled: true, html: icon("screen", 18) + "Начать трансляцию", onclick: () => live(sel) });
+  // во время трансляции то же окно меняет источник: старая останавливается, новая начинается сразу
+  const switching = !!S.screen;
+  const go = h("button", { class: "btn primary sp-go", disabled: true, html: icon("screen", 18) + (switching ? "Переключить" : "Начать трансляцию"), onclick: () => live(sel) });
 
   const setPreset = (part) => {
     const p = { ...presetParts(), ...part };
@@ -2136,7 +2139,7 @@ function openScreenPicker() {
 
   const box = h("div", { class: "modal sp-modal" },
     h("div", { class: "sp-head" },
-      h("h2", {}, "Трансляция экрана"),
+      h("h2", {}, switching ? "Сменить источник трансляции" : "Трансляция экрана"),
       h("button", { class: "sp-x", title: "Закрыть (Esc)", html: icon("x", 20), onclick: () => close() })),
     tabs, grid, settings,
     h("div", { class: "modal-foot sp-foot" },
@@ -2288,6 +2291,7 @@ async function beginScreen(id, viaBrowser) {
     if (!S.screen) return; // трансляцию остановили, пока договаривались
     // своя картинка у нас - только превью, другу ее не отправить: нужен браузерный захват
     if (!S.native && own) return beginScreen(id, true);
+    if (S.native) attachLocalPreview();
   }
   if (!S.native) await p.setTrack("screen", v);
   await applyScreenAudio();
@@ -2366,7 +2370,7 @@ async function ownScreenStream(id) {
     // снимок экрана стоит ~20 мс процессора - 5 к/с и ни одного, пока окно свернуто
     const fps = 5;
     const track = canvas.captureStream(fps).getVideoTracks()[0];
-    const frame = async () => {
+    let frame = async () => {
       if (stopped) return;
       const t0 = performance.now();
       if (document.hidden) {
@@ -2391,7 +2395,17 @@ async function ownScreenStream(id) {
     };
     await frame();
     const restartAudio = () => startAudio().catch((e) => toast("Звук трансляции: " + e.message, "err"));
-    return { stream: new MediaStream([track, dst.stream.getAudioTracks()[0]]), stop, restartAudio };
+    // снимки не нужны, пока превью идет готовым потоком (attachLocalPreview)
+    let paused = false;
+    const setSnapshots = (on) => {
+      if (paused === !on || stopped) return;
+      paused = !on;
+      clearTimeout(timer);
+      if (on) frame();
+    };
+    const frame0 = frame;
+    frame = async () => { if (!paused) await frame0(); };
+    return { stream: new MediaStream([track, dst.stream.getAudioTracks()[0]]), stop, restartAudio, setSnapshots, snapTrack: track };
   } catch (e) {
     stop();
     throw e;
@@ -2444,6 +2458,68 @@ async function startNative(id) {
   return false;
 }
 
+// attachLocalPreview - превью своей трансляции готовым потоком H.264 (тем же,
+// что у друга) вторым соединением от программы: полное разрешение и частота,
+// декодирует видеокарта. Не вышло или соединение упало - снова снимки экрана.
+S.localPrev = null;
+async function attachLocalPreview() {
+  if (!S.native || !S.screen || !S.screenOwn) return;
+  closeLocalPreview();
+  const own = S.screenOwn;
+  const lp = { pc: new RTCPeerConnection({ iceServers: [] }), track: null };
+  S.localPrev = lp;
+  const back = () => {
+    if (S.localPrev !== lp) return;
+    closeLocalPreview();
+  };
+  try {
+    const got = new Promise((res) => { lp.pc.ontrack = (e) => res(e.track); });
+    const r = await api("nscreen/preview");
+    await lp.pc.setRemoteDescription({ type: "offer", sdp: r.sdp });
+    await lp.pc.setLocalDescription(await lp.pc.createAnswer());
+    await gathered(lp.pc, 2000);
+    if (S.localPrev !== lp) return;
+    await api("nscreen/preview-answer", { sdp: lp.pc.localDescription.sdp });
+    const track = await Promise.race([got, sleep(5000).then(() => null)]);
+    if (!track) throw new Error("нет дорожки");
+    // ждем первый кадр, чтобы не показать черноту вместо снимков
+    const probe = h("video", { muted: true, playsinline: true });
+    probe.srcObject = new MediaStream([track]);
+    await probe.play().catch(() => {});
+    await Promise.race([new Promise((res) => probe.requestVideoFrameCallback(() => res())), sleep(6000)]);
+    probe.srcObject = null;
+    if (S.localPrev !== lp || !S.screen || S.screenOwn !== own) return back();
+    for (const rc of lp.pc.getReceivers()) { try { rc.jitterBufferTarget = 0; } catch (e) { /* старый движок */ } }
+    lp.track = track;
+    S.screen.removeTrack(own.snapTrack);
+    S.screen.addTrack(track);
+    own.setSnapshots(false);
+    lp.pc.onconnectionstatechange = () => {
+      if (["failed", "closed", "disconnected"].includes(lp.pc.connectionState)) back();
+    };
+    renderAll();
+  } catch (e) {
+    console.warn("превью своей трансляции:", e);
+    back();
+  }
+}
+
+// closeLocalPreview - вернуть снимки экрана вместо готового потока.
+// final - трансляция заканчивается, снимки не возобновлять
+function closeLocalPreview(final) {
+  const lp = S.localPrev;
+  if (!lp) return;
+  S.localPrev = null;
+  try { lp.pc.close(); } catch (e) { /* уже закрыто */ }
+  const own = S.screenOwn;
+  if (!final && lp.track && S.screen && own) {
+    S.screen.removeTrack(lp.track);
+    if (!S.screen.getVideoTracks().length) S.screen.addTrack(own.snapTrack);
+    own.setSnapshots(true);
+    renderAll();
+  }
+}
+
 function stopNative() {
   if (!S.native) return;
   S.native = false;
@@ -2475,6 +2551,7 @@ async function restartNative(why) {
       return;
     }
     S.native = ok;
+    if (ok) attachLocalPreview();
     if (!ok) {
       toast("Захват через видеокарту сбоит - транслирую через браузер", "err");
       // без браузерного захвата у нас только превью - берем браузерный
@@ -3272,6 +3349,7 @@ async function tuneScreen(keepStep) {
 
 function stopScreen(silent) {
   if (!S.screen) return;
+  closeLocalPreview(true);
   stopNative();
   if (S.screenOwn) S.screenOwn.stop();
   S.screenOwn = null;
@@ -3298,7 +3376,9 @@ $("#vpScreen").onclick = toggleScreen;
 $("#sbScreen").onclick = toggleScreen;
 
 $("#sbScreenOpts").onclick = (e) => {
-  const items = [h("div", { class: "menu-title" }, "Качество")];
+  const items = [];
+  if (S.screen) items.push(menuItem("Сменить экран или окно", false, () => openScreenPicker()), h("div", { class: "menu-sep" }));
+  items.push(h("div", { class: "menu-title" }, "Качество"));
   for (const [k, pr] of Object.entries(SCREEN_PRESETS)) {
     items.push(menuItem(pr.label, S.media.screenPreset === k, () => setMedia({ screenPreset: k }, tuneScreen)));
   }
@@ -3614,6 +3694,7 @@ function screenMenu(e, who) {
     menuItem("Статистика", S.showStats, () => { S.showStats = !S.showStats; renderStage(); }),
     menuItem("Сохранить кадр", false, () => snapshot(who).catch(fail)),
   ];
+  if (me) items.splice(1, 0, menuItem("Сменить экран или окно", false, () => openScreenPicker()));
   if (!me) {
     items.push(h("div", { class: "menu-sep" }),
       menuSlider("Громкость трансляции", v.stream, (x) => setVol(id, { stream: x, streamMuted: false })),

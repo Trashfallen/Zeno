@@ -167,6 +167,27 @@ func nativeSender() *nativecap.Sender {
 	return native
 }
 
+// NativePreview - предложение для превью своей трансляции в своей же странице.
+func (a *App) NativePreview() (any, error) {
+	s := nativeSender()
+	if s == nil {
+		return nil, errors.New("свой захват не запущен")
+	}
+	sdp, err := s.LocalOffer()
+	if err != nil {
+		return nil, err
+	}
+	return M{"sdp": sdp}, nil
+}
+
+func (a *App) NativePreviewAnswer(sdp string) error {
+	s := nativeSender()
+	if s == nil {
+		return errors.New("свой захват не запущен")
+	}
+	return s.LocalAnswer(sdp)
+}
+
 func (a *App) NativeAnswer(sdp string) error {
 	s := nativeSender()
 	if s == nil {
@@ -244,12 +265,28 @@ func (s *Server) sysAudioStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ch := make(chan []float32, 64)
-	stop, err := sysaudio.Start(o, func(b []float32) {
+	put := func(b []float32) {
 		select {
 		case ch <- b:
 		default: // страница не успевает - кусок теряем, задержка не копится
 		}
-	})
+	}
+	var stop func()
+	var err error
+	if o.PID != 0 {
+		stop, err = sysaudio.Start(o, put)
+	} else {
+		// не «все, кроме Zeno» одним захватом: на устройствах с пространственным
+		// звуком (THX у Razer) Windows его не соблюдает и голос друга уходил в
+		// трансляцию; программы со звуком берутся по одной и сводятся
+		last := -1
+		stop, err = sysaudio.StartAllExcept(uint32(os.Getpid()), put, func(n int) {
+			if n != last {
+				last = n
+				logf("Звук системы: программ со звуком %d", n)
+			}
+		})
+	}
 	if err != nil {
 		logf("Звук системы: %v", err)
 		writeJSON(w, 500, M{"error": err.Error()})

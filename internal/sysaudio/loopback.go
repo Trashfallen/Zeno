@@ -145,6 +145,8 @@ func (h *handler) forget() {
 // PID и его дети (игра, браузер с процессом звука и т.п.).
 type Options struct {
 	PID uint32
+	// ExcludePID - чей звук не брать (вместе с детьми), если PID == 0; 0 - свой процесс
+	ExcludePID uint32
 }
 
 // ---------- захват ----------
@@ -261,6 +263,8 @@ func activate(o Options) (com, error) {
 	}{1, uint32(os.Getpid()), 1}
 	if o.PID != 0 {
 		params.pid, params.mode = o.PID, 0
+	} else if o.ExcludePID != 0 {
+		params.pid = o.ExcludePID
 	}
 	pv := struct { // PROPVARIANT с VT_BLOB
 		vt         uint16

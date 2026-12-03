@@ -31,6 +31,7 @@ type Sender struct {
 
 	ladderReset atomic.Bool
 	est         cc.BandwidthEstimator
+	preview     localPreview // превью у себя (preview.go)
 
 	mu      sync.Mutex
 	fps     int
@@ -64,8 +65,8 @@ type ICEServer struct {
 }
 
 // NewSender запускает захват и готовит предложение для браузера друга.
-func NewSender(o Options, ice []ICEServer) (*Sender, string, error) {
-	m := &webrtc.MediaEngine{}
+// registerH264 - H.264 (High и Baseline) с обратной связью, как у браузера.
+func registerH264(m *webrtc.MediaEngine) error {
 	fb := []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}, {Type: "ccm", Parameter: "fir"}, {Type: "transport-cc"}}
 	for i, fmtp := range []string{
 		"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f",
@@ -75,8 +76,16 @@ func NewSender(o Options, ice []ICEServer) (*Sender, string, error) {
 			RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: fmtp, RTCPFeedback: fb},
 			PayloadType:        webrtc.PayloadType(102 + 2*i),
 		}, webrtc.RTPCodecTypeVideo); err != nil {
-			return nil, "", err
+			return err
 		}
+	}
+	return nil
+}
+
+func NewSender(o Options, ice []ICEServer) (*Sender, string, error) {
+	m := &webrtc.MediaEngine{}
+	if err := registerH264(m); err != nil {
+		return nil, "", err
 	}
 	// Оценка канала как в браузере (GCC по задержкам и потерям) и пейсер:
 	// пакеты кадра уходят равномерно каждые 5 мс, а не пачкой. Без этого
@@ -451,6 +460,7 @@ func (s *Sender) Stop() {
 	if str != nil {
 		str.Stop()
 	}
+	s.closePreview()
 	if s.pc != nil {
 		_ = s.pc.Close()
 	}
