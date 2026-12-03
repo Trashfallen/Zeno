@@ -208,6 +208,7 @@ func (s *Sender) write(f Frame) {
 		p.Timestamp = ts
 		_ = s.track.WriteRTP(p)
 	}
+	s.previewFrame(f)
 }
 
 // readRTCP: запросы ключевого кадра от браузера друга (потери, подключение).

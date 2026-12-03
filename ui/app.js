@@ -2458,49 +2458,76 @@ async function startNative(id) {
   return false;
 }
 
-// attachLocalPreview - превью своей трансляции готовым потоком H.264 (тем же,
-// что у друга) вторым соединением от программы: полное разрешение и частота,
-// декодирует видеокарта. Не вышло или соединение упало - снова снимки экрана.
+// attachLocalPreview - превью своей трансляции: те же кадры H.264, что уходят
+// другу, программа отдает потоком (nscreen/preview-stream), страница декодирует
+// их видеокартой (WebCodecs) в дорожку (MediaStreamTrackGenerator). Полное
+// разрешение и частота, без сетевого соединения. Не вышло - снимки экрана.
 S.localPrev = null;
 async function attachLocalPreview() {
   if (!S.native || !S.screen || !S.screenOwn) return;
+  if (typeof VideoDecoder === "undefined" || typeof MediaStreamTrackGenerator === "undefined") return;
   closeLocalPreview();
   const own = S.screenOwn;
-  const lp = { pc: new RTCPeerConnection({ iceServers: [] }), track: null };
+  const gen = new MediaStreamTrackGenerator({ kind: "video" });
+  const writer = gen.writable.getWriter();
+  const lp = { ctl: new AbortController(), gen, writer, dec: null, track: null };
   S.localPrev = lp;
-  const back = () => {
+  const back = (why) => {
     if (S.localPrev !== lp) return;
+    if (why) console.warn("превью своей трансляции:", why);
     closeLocalPreview();
   };
-  try {
-    const got = new Promise((res) => { lp.pc.ontrack = (e) => res(e.track); });
-    const r = await api("nscreen/preview");
-    await lp.pc.setRemoteDescription({ type: "offer", sdp: r.sdp });
-    await lp.pc.setLocalDescription(await lp.pc.createAnswer());
-    await gathered(lp.pc, 2000);
-    if (S.localPrev !== lp) return;
-    await api("nscreen/preview-answer", { sdp: lp.pc.localDescription.sdp });
-    const track = await Promise.race([got, sleep(5000).then(() => null)]);
-    if (!track) throw new Error("нет дорожки");
-    // ждем первый кадр, чтобы не показать черноту вместо снимков
-    const probe = h("video", { muted: true, playsinline: true });
-    probe.srcObject = new MediaStream([track]);
-    await probe.play().catch(() => {});
-    await Promise.race([new Promise((res) => probe.requestVideoFrameCallback(() => res())), sleep(6000)]);
-    probe.srcObject = null;
-    if (S.localPrev !== lp || !S.screen || S.screenOwn !== own) return back();
-    for (const rc of lp.pc.getReceivers()) { try { rc.jitterBufferTarget = 0; } catch (e) { /* старый движок */ } }
-    lp.track = track;
+  const swap = () => {
+    if (lp.track || S.localPrev !== lp || !S.screen || S.screenOwn !== own) return;
+    lp.track = gen;
     S.screen.removeTrack(own.snapTrack);
-    S.screen.addTrack(track);
+    S.screen.addTrack(gen);
     own.setSnapshots(false);
-    lp.pc.onconnectionstatechange = () => {
-      if (["failed", "closed", "disconnected"].includes(lp.pc.connectionState)) back();
-    };
     renderAll();
+  };
+  try {
+    lp.dec = new VideoDecoder({
+      output: (frame) => {
+        if (S.localPrev !== lp) return frame.close();
+        swap();
+        writer.write(frame).catch(() => frame.close());
+      },
+      error: (e) => back(e),
+    });
+    lp.dec.configure({ codec: "avc1.640033", optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" });
+    const r = await apiRaw("nscreen/preview-stream", { signal: lp.ctl.signal });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const rd = r.body.getReader();
+    let buf = new Uint8Array(0);
+    let started = false;
+    for (;;) {
+      const { value, done } = await rd.read();
+      if (done || S.localPrev !== lp) break;
+      const joined = new Uint8Array(buf.length + value.length);
+      joined.set(buf);
+      joined.set(value, buf.length);
+      buf = joined;
+      // кадры: [длина u32][ключевой u8][время, мкс u64][данные]
+      let off = 0;
+      while (buf.length - off >= 13) {
+        const dv = new DataView(buf.buffer, buf.byteOffset + off);
+        const len = dv.getUint32(0, true);
+        if (buf.length - off < 13 + len) break;
+        const key = dv.getUint8(4) === 1;
+        const ts = Number(dv.getBigUint64(5, true));
+        const data = buf.subarray(off + 13, off + 13 + len);
+        off += 13 + len;
+        if (!started && !key) continue;
+        started = true;
+        // декодер не успевает (окно свернуто и т.п.) - лишнее до ключевого кадра не копим
+        if (lp.dec.decodeQueueSize > 6 && !key) continue;
+        lp.dec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: ts, data }));
+      }
+      buf = buf.slice(off);
+    }
+    back("поток кадров закончился");
   } catch (e) {
-    console.warn("превью своей трансляции:", e);
-    back();
+    back(e);
   }
 }
 
@@ -2510,14 +2537,19 @@ function closeLocalPreview(final) {
   const lp = S.localPrev;
   if (!lp) return;
   S.localPrev = null;
-  try { lp.pc.close(); } catch (e) { /* уже закрыто */ }
+  try { lp.ctl.abort(); } catch (e) { /* уже */ }
+  try { if (lp.dec && lp.dec.state !== "closed") lp.dec.close(); } catch (e) { /* уже */ }
+  try { lp.writer.close().catch(() => {}); } catch (e) { /* уже */ }
   const own = S.screenOwn;
-  if (!final && lp.track && S.screen && own) {
+  if (lp.track && S.screen) {
     S.screen.removeTrack(lp.track);
-    if (!S.screen.getVideoTracks().length) S.screen.addTrack(own.snapTrack);
-    own.setSnapshots(true);
-    renderAll();
+    if (!final && own) {
+      if (!S.screen.getVideoTracks().length) S.screen.addTrack(own.snapTrack);
+      own.setSnapshots(true);
+    }
   }
+  try { lp.gen.stop(); } catch (e) { /* уже */ }
+  if (!final && lp.track) renderAll();
 }
 
 function stopNative() {

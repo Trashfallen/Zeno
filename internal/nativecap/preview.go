@@ -1,117 +1,79 @@
 package nativecap
 
-// Превью своей трансляции у себя: тот же поток H.264, что уходит другу,
-// вторым соединением в свою же страницу (тот же track - pion раздает пакеты
-// всем подключенным). Браузер декодирует его видеокартой: полное разрешение и
-// частота, как видит друг, почти без нагрузки на процессор. Раньше превью было
-// снимками экрана 5 к/с.
+// Превью своей трансляции у себя: те же кадры H.264, что уходят другу,
+// отдаются своей странице напрямую (локальный API), а она декодирует их
+// видеокартой (WebCodecs). Полное разрешение и частота, как видит друг, почти
+// без нагрузки на процессор и без сетевого соединения: второе соединение
+// WebRTC к своей же странице у пользователя не поднималось (брандмауэр, VPN-
+// адаптеры), и оставались снимки экрана 5 к/с.
 
 import (
-	"errors"
 	"sync"
 	"time"
-
-	"github.com/pion/interceptor"
-	"github.com/pion/rtcp"
-	"github.com/pion/webrtc/v4"
 )
 
+type previewSub struct {
+	ch       chan Frame
+	needKey  bool // кадр пропал (страница не успевала) - ждем ключевой
+	lastAskK time.Time
+}
+
 type localPreview struct {
-	mu sync.Mutex
-	pc *webrtc.PeerConnection
+	mu   sync.Mutex
+	subs map[*previewSub]bool
 }
 
-// LocalOffer создает соединение для превью и возвращает предложение SDP.
-// Прошлое превью (например, страница перезагрузилась) закрывается.
-func (s *Sender) LocalOffer() (string, error) {
-	if s == nil || s.track == nil {
-		return "", errors.New("свой захват не запущен")
-	}
-	m := &webrtc.MediaEngine{}
-	if err := registerH264(m); err != nil {
-		return "", err
-	}
-	ir := &interceptor.Registry{}
-	if err := webrtc.RegisterDefaultInterceptors(m, ir); err != nil {
-		return "", err
-	}
-	se := webrtc.SettingEngine{}
-	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
-	api := webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(ir), webrtc.WithSettingEngine(se))
-	pc, err := api.NewPeerConnection(webrtc.Configuration{}) // только адреса этого ПК, без STUN
-	if err != nil {
-		return "", err
-	}
-	rs, err := pc.AddTrack(s.track)
-	if err != nil {
-		pc.Close()
-		return "", err
-	}
-	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
-		if st == webrtc.PeerConnectionStateConnected {
-			s.stream.KeyFrame() // превью начинается с ключевого кадра, без ожидания следующего
-		}
-	})
-	go func() {
-		var last time.Time
-		for {
-			pkts, _, err := rs.ReadRTCP()
-			if err != nil {
-				return
-			}
-			for _, p := range pkts {
-				switch p.(type) {
-				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
-					// превью не должно часто дергать ключевые кадры у друга
-					if time.Since(last) > 2*time.Second {
-						last = time.Now()
-						s.stream.KeyFrame()
-					}
-				}
-			}
-		}
-	}()
-	offer, err := pc.CreateOffer(nil)
-	if err != nil {
-		pc.Close()
-		return "", err
-	}
-	gathered := webrtc.GatheringCompletePromise(pc)
-	if err := pc.SetLocalDescription(offer); err != nil {
-		pc.Close()
-		return "", err
-	}
-	select {
-	case <-gathered:
-	case <-time.After(3 * time.Second):
-	}
+// PreviewSubscribe - кадры для превью; cancel отписывает. Сразу просит
+// ключевой кадр, чтобы картинка появилась без ожидания.
+func (s *Sender) PreviewSubscribe() (<-chan Frame, func()) {
+	sub := &previewSub{ch: make(chan Frame, 8), needKey: true}
 	s.preview.mu.Lock()
-	old := s.preview.pc
-	s.preview.pc = pc
-	s.preview.mu.Unlock()
-	if old != nil {
-		_ = old.Close()
+	if s.preview.subs == nil {
+		s.preview.subs = map[*previewSub]bool{}
 	}
-	return pc.LocalDescription().SDP, nil
+	s.preview.subs[sub] = true
+	s.preview.mu.Unlock()
+	s.stream.KeyFrame()
+	var once sync.Once
+	return sub.ch, func() {
+		once.Do(func() {
+			s.preview.mu.Lock()
+			if s.preview.subs[sub] {
+				delete(s.preview.subs, sub)
+				close(sub.ch)
+			}
+			s.preview.mu.Unlock()
+		})
+	}
 }
 
-// LocalAnswer принимает ответ своей страницы.
-func (s *Sender) LocalAnswer(sdp string) error {
+// previewFrame раздает кадр подписчикам, не задерживая отправку другу
+func (s *Sender) previewFrame(f Frame) {
 	s.preview.mu.Lock()
-	pc := s.preview.pc
-	s.preview.mu.Unlock()
-	if pc == nil {
-		return errors.New("превью не запущено")
+	defer s.preview.mu.Unlock()
+	for sub := range s.preview.subs {
+		if sub.needKey && !f.Key {
+			// без ключевого кадра декодер не начнет - попросим, но не чаще раза в 2 с
+			if time.Since(sub.lastAskK) > 2*time.Second {
+				sub.lastAskK = time.Now()
+				go s.stream.KeyFrame()
+			}
+			continue
+		}
+		select {
+		case sub.ch <- f:
+			sub.needKey = false
+		default:
+			sub.needKey = true
+		}
 	}
-	return pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: sdp})
 }
 
 func (s *Sender) closePreview() {
 	s.preview.mu.Lock()
-	pc := s.preview.pc
-	s.preview.pc = nil
-	s.preview.mu.Unlock()
-	if pc != nil {
-		_ = pc.Close()
+	for sub := range s.preview.subs {
+		close(sub.ch)
 	}
+	s.preview.subs = nil
+	s.preview.mu.Unlock()
 }

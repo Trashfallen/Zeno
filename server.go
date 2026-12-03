@@ -140,6 +140,9 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	case "screen/frame":
 		s.screenFrame(w, r)
 		return
+	case "nscreen/preview-stream":
+		s.nativePreviewStream(w, r)
+		return
 	}
 	body := M{}
 	if r.Method == http.MethodPost {
@@ -234,10 +237,6 @@ func (s *Server) route(path string, body M) (any, error) {
 		return nil, nil
 	case "nscreen/start":
 		return app.NativeStart(body)
-	case "nscreen/preview":
-		return app.NativePreview()
-	case "nscreen/preview-answer":
-		return nil, app.NativePreviewAnswer(str(body, "sdp"))
 	case "nscreen/answer":
 		return nil, app.NativeAnswer(str(body, "sdp"))
 	case "nscreen/quality":

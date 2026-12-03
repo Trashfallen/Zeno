@@ -4,6 +4,7 @@ package main
 // с превью и проход родного диалога Chromium вместо пользователя.
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -167,27 +168,6 @@ func nativeSender() *nativecap.Sender {
 	return native
 }
 
-// NativePreview - предложение для превью своей трансляции в своей же странице.
-func (a *App) NativePreview() (any, error) {
-	s := nativeSender()
-	if s == nil {
-		return nil, errors.New("свой захват не запущен")
-	}
-	sdp, err := s.LocalOffer()
-	if err != nil {
-		return nil, err
-	}
-	return M{"sdp": sdp}, nil
-}
-
-func (a *App) NativePreviewAnswer(sdp string) error {
-	s := nativeSender()
-	if s == nil {
-		return errors.New("свой захват не запущен")
-	}
-	return s.LocalAnswer(sdp)
-}
-
 func (a *App) NativeAnswer(sdp string) error {
 	s := nativeSender()
 	if s == nil {
@@ -325,4 +305,49 @@ func (s *Server) screenFrame(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Type", "image/jpeg")
 	h.Set("Cache-Control", "no-store")
 	_, _ = w.Write(b)
+}
+
+// nativePreviewStream - кадры своего захвата для превью в своей странице:
+// [длина u32][1 - ключевой u8][время кадра, мкс u64][Annex B]... (little-endian).
+// Страница декодирует их WebCodecs. Идет, пока страница держит запрос.
+func (s *Server) nativePreviewStream(w http.ResponseWriter, r *http.Request) {
+	snd := nativeSender()
+	fl, ok := w.(http.Flusher)
+	if snd == nil || !ok {
+		writeJSON(w, 404, M{"error": "свой захват не запущен"})
+		return
+	}
+	ch, cancel := snd.PreviewSubscribe()
+	defer cancel()
+	logf("Свой захват: превью у себя подключено")
+	defer logf("Свой захват: превью у себя отключено")
+	h := w.Header()
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Cache-Control", "no-store")
+	w.WriteHeader(200)
+	fl.Flush()
+	head := make([]byte, 13)
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case f, ok := <-ch:
+			if !ok {
+				return // захват остановлен
+			}
+			binary.LittleEndian.PutUint32(head[0:], uint32(len(f.Data)))
+			head[4] = 0
+			if f.Key {
+				head[4] = 1
+			}
+			binary.LittleEndian.PutUint64(head[5:], uint64(f.TS/time.Microsecond))
+			if _, err := w.Write(head); err != nil {
+				return
+			}
+			if _, err := w.Write(f.Data); err != nil {
+				return
+			}
+			fl.Flush()
+		}
+	}
 }
