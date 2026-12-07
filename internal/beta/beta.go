@@ -37,6 +37,8 @@ type File struct {
 	RequireBound bool `json:"require_bound,omitempty"`
 	// Relay - адрес своего сервера, зашифрованный для каждого участника (см. RelayBox)
 	Relay []RelayBox `json:"relay,omitempty"`
+	// Pack - ключ вшитого пака звуков, зашифрованный для каждого участника (pack.go)
+	Pack []RelayBox `json:"pack,omitempty"`
 }
 
 type Binding struct {
@@ -198,15 +200,18 @@ type RelayBox struct {
 	Box   string `json:"box"`
 }
 
-func relayGCM(cert []byte) (cipher.AEAD, error) {
-	k := sha256.Sum256(append([]byte("zeno-relay-v1|"), cert...))
+const relayLabel = "zeno-relay-v1|"
+
+// certGCM - шифр участника: ключ из метки и его сертификата v1
+func certGCM(label string, cert []byte) (cipher.AEAD, error) {
+	k := sha256.Sum256(append([]byte(label), cert...))
 	return newGCM(k[:])
 }
 
-// SealRelay шифрует адрес для участника (для утилиты администратора).
-func SealRelay(master ed25519.PrivateKey, login, value string) (RelayBox, error) {
+// sealFor шифрует value для участника login (сертификат считает администратор)
+func sealFor(label string, master ed25519.PrivateKey, login string, value []byte) (RelayBox, error) {
 	login = NormLogin(login)
-	gcm, err := relayGCM(ed25519.Sign(master, message(login)))
+	gcm, err := certGCM(label, ed25519.Sign(master, message(login)))
 	if err != nil {
 		return RelayBox{}, err
 	}
@@ -214,33 +219,43 @@ func SealRelay(master ed25519.PrivateKey, login, value string) (RelayBox, error)
 	if _, err := rand.Read(nonce); err != nil {
 		return RelayBox{}, err
 	}
-	box := gcm.Seal(nil, nonce, []byte(value), []byte(login))
+	box := gcm.Seal(nil, nonce, value, []byte(login))
 	return RelayBox{Login: login, Nonce: b64.EncodeToString(nonce), Box: b64.EncodeToString(box)}, nil
 }
 
-// OpenRelay - адрес своего сервера для участника с действующим сертификатом, иначе "".
-func (f *File) OpenRelay(login string, cert []byte) string {
+// openFor - запись участника из boxes, открытая его сертификатом; иначе nil
+func (f *File) openFor(boxes []RelayBox, label, login string, cert []byte) []byte {
 	login = NormLogin(login)
 	if !f.Verify(login, cert) {
-		return ""
+		return nil
 	}
-	for _, r := range f.Relay {
+	for _, r := range boxes {
 		if r.Login != login {
 			continue
 		}
 		nonce, err1 := b64.DecodeString(r.Nonce)
 		box, err2 := b64.DecodeString(r.Box)
-		gcm, err3 := relayGCM(cert)
+		gcm, err3 := certGCM(label, cert)
 		if errors.Join(err1, err2, err3) != nil {
-			return ""
+			return nil
 		}
 		v, err := gcm.Open(nil, nonce, box, []byte(login))
 		if err != nil {
-			return ""
+			return nil
 		}
-		return string(v)
+		return v
 	}
-	return ""
+	return nil
+}
+
+// SealRelay шифрует адрес для участника (для утилиты администратора).
+func SealRelay(master ed25519.PrivateKey, login, value string) (RelayBox, error) {
+	return sealFor(relayLabel, master, login, []byte(value))
+}
+
+// OpenRelay - адрес своего сервера для участника с действующим сертификатом, иначе "".
+func (f *File) OpenRelay(login string, cert []byte) string {
+	return string(f.openFor(f.Relay, relayLabel, login, cert))
 }
 
 // RelayAdmin - текущий адрес (для утилиты администратора): открывает первую запись.

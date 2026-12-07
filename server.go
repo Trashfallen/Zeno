@@ -196,6 +196,7 @@ func (s *Server) route(path string, body M) (any, error) {
 			return nil, err
 		}
 		app.auto.Start(acc)
+		go app.sounds.InstallBetaPack(acc)
 		_ = app.cfg.Set(M{"last_login": str(body, "login")})
 		return s.state(), nil
 	case "logout":

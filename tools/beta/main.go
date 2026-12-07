@@ -7,6 +7,8 @@
 //	go run ./tools/beta strict on|off    принимать новых друзей только с сертификатом v2
 //	go run ./tools/beta relay set        адрес своего сервера (zeno+wss://...) из stdin, для всех участников
 //	go run ./tools/beta relay show|clear
+//	go run ./tools/beta pack set <папка>  пак звуков (*.mp3) только для участников: soundpack.bin + ключ в beta_users.json
+//	go run ./tools/beta pack clear
 //	go run ./tools/beta list
 //
 // Сертификат v1 подписывает только логин, с ним можно выдать себя за участника.
@@ -19,7 +21,9 @@
 package main
 
 import (
+	"archive/zip"
 	"bufio"
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -47,7 +51,7 @@ func keyPath() string {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Println("команды: add <логин>..., passwd <логин>, remove <логин>, bind <код дружбы>..., strict on|off, relay set|show|clear, list")
+		fmt.Println("команды: add <логин>..., passwd <логин>, remove <логин>, bind <код дружбы>..., strict on|off, relay set|show|clear, pack set <папка>|clear, list")
 		os.Exit(2)
 	}
 	f, err := load()
@@ -127,6 +131,28 @@ func main() {
 		default:
 			fail(errors.New("relay set, relay show или relay clear"))
 		}
+	case "pack":
+		// пак звуков: zip из *.mp3 папки, зашифрован случайным ключом; ключ - для каждого участника
+		master, err := masterKey(f)
+		if err != nil {
+			fail(err)
+		}
+		switch {
+		case len(args) == 1 && args[0] == "clear":
+			f.Pack = nil
+			if err := os.WriteFile(packPath, nil, 0o644); err != nil {
+				fail(err)
+			}
+			fmt.Println("пак звуков убран")
+		case len(args) == 2 && args[0] == "set":
+			n, err := writePack(f, master, args[1])
+			if err != nil {
+				fail(err)
+			}
+			fmt.Printf("пак: файлов %d, зашифрован для участников: %d\n", n, len(f.Pack))
+		default:
+			fail(errors.New("pack set <папка> или pack clear"))
+		}
 	case "strict":
 		if len(args) != 1 || (args[0] != "on" && args[0] != "off") {
 			fail(errors.New("strict on или strict off"))
@@ -174,6 +200,11 @@ func main() {
 				fail(err)
 			}
 		}
+		if k := f.PackKeyAdmin(master); k != nil {
+			if err := sealPackAll(f, master, k); err != nil {
+				fail(err)
+			}
+		}
 	case "remove":
 		for _, login := range args {
 			login = beta.NormLogin(login)
@@ -182,6 +213,7 @@ func main() {
 				f.Revoked = append(f.Revoked, login)
 			}
 			f.Relay = slices.DeleteFunc(f.Relay, func(r beta.RelayBox) bool { return r.Login == login })
+			f.Pack = slices.DeleteFunc(f.Pack, func(r beta.RelayBox) bool { return r.Login == login })
 			fmt.Println("отозван:", login)
 		}
 	default:
@@ -191,6 +223,69 @@ func main() {
 		fail(err)
 	}
 	fmt.Println("beta_users.json обновлен - соберите и выпустите новую версию")
+}
+
+const packPath = "soundpack.bin" // в корне проекта, вшивается в программу
+
+// writePack собирает zip из *.mp3 папки, шифрует новым ключом в soundpack.bin
+// и раздает ключ участникам.
+func writePack(f *beta.File, master ed25519.PrivateKey, dir string) (int, error) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	n := 0
+	for _, e := range ents {
+		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".mp3") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return 0, err
+		}
+		// mp3 уже сжат: Store, без Deflate
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: strings.ToLower(e.Name()), Method: zip.Store})
+		if err != nil {
+			return 0, err
+		}
+		if _, err := w.Write(b); err != nil {
+			return 0, err
+		}
+		n++
+	}
+	if err := zw.Close(); err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		return 0, errors.New("в папке нет mp3")
+	}
+	k := beta.PackKey()
+	blob, err := beta.SealPack(k, buf.Bytes())
+	if err != nil {
+		return 0, err
+	}
+	if err := sealPackAll(f, master, k); err != nil {
+		return 0, err
+	}
+	return n, os.WriteFile(packPath, blob, 0o644)
+}
+
+// sealPackAll шифрует ключ пака заново для всех участников.
+func sealPackAll(f *beta.File, master ed25519.PrivateKey, k []byte) error {
+	f.Pack = nil
+	for _, u := range f.Users {
+		if slices.Contains(f.Revoked, u.Login) {
+			continue
+		}
+		r, err := beta.SealPackKey(master, u.Login, k)
+		if err != nil {
+			return err
+		}
+		f.Pack = append(f.Pack, r)
+	}
+	return nil
 }
 
 // sealRelayAll шифрует адрес своего сервера заново для всех участников.

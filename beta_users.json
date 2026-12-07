@@ -37,5 +37,22 @@
       "nonce": "3Pf4yxPeojWZ8YkJ",
       "box": "RlZXkBQjLywC94dcJSFTtLmJ50PT/4BF14HjdiEHtHE9WhzvHalNudDLDcfudTPrQVnZKyeg+YT23Z8NzmAR+JgJ2XWc3NYP9F5xv6tOdJnfu9KRhjf+OSOYu51+pH85Msi4n3rptPEC7UHL"
     }
+  ],
+  "pack": [
+    {
+      "login": "alpha",
+      "nonce": "J2VYvy2ATWVqmelb",
+      "box": "4IbpyyaDkZbncijQqYvfM3chUGfq9oAZO5DXUzqVaCS8HxTDiAIc+u2fj9izjkTW"
+    },
+    {
+      "login": "bravo",
+      "nonce": "H7z+2sJNz301/XBt",
+      "box": "EXVAByjEaN61EwYrhiEvj/KFCkl0CNreaTq0RvZ/aL9W5QhmTRW3J7qFj6CtKz3+"
+    },
+    {
+      "login": "charlie",
+      "nonce": "w/J8qcZ0NmFYkxAl",
+      "box": "e2s9xmc6ZCw7ATHcw64hZrQyD07xtnHEsQmZHthuZ8HMkYjf/GbYbYwpgq0o+03i"
+    }
   ]
 }
