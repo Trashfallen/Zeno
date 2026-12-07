@@ -2,16 +2,16 @@ package main
 
 // Пак звуков беты вшит в программу зашифрованным (soundpack.bin, утилита
 // `go run ./tools/beta pack set <папка>`). Ключ открывается только
-// сертификатом участника, поэтому пак распаковывается после входа - в
-// sounds/pack, откуда его берет Sounds. Один раз на каждый новый пак: метка
-// .zeno-pack хранит его отпечаток, удаленные потом файлы сами не вернутся.
+// сертификатом участника, поэтому пак открывается после входа - и только в
+// память (Sounds.mem): mp3 на диск не попадают. Прежние версии распаковывали
+// пак в sounds/pack - такие файлы при загрузке удаляются, свои звуки
+// пользователя (другое содержимое) остаются.
 
 import (
 	"archive/zip"
 	"bytes"
 	"crypto/sha256"
 	_ "embed"
-	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,16 +22,12 @@ import (
 //go:embed soundpack.bin
 var soundPackBlob []byte
 
+// метка распаковки прежних версий
 const packMark = ".zeno-pack"
 
-// InstallBetaPack распаковывает пак беты для вошедшего участника.
-func (s *Sounds) InstallBetaPack(acc *Account) {
+// LoadBetaPack открывает пак беты в память для вошедшего участника.
+func (s *Sounds) LoadBetaPack(acc *Account) {
 	if len(soundPackBlob) == 0 || acc == nil {
-		return
-	}
-	sum := sha256.Sum256(soundPackBlob)
-	mark := hex.EncodeToString(sum[:8])
-	if b, err := os.ReadFile(filepath.Join(s.pack, packMark)); err == nil && strings.TrimSpace(string(b)) == mark {
 		return
 	}
 	acc.mu.Lock()
@@ -41,54 +37,75 @@ func (s *Sounds) InstallBetaPack(acc *Account) {
 	if err != nil {
 		return
 	}
-	n, err := unpackSounds(betaUsers, login, cert, soundPackBlob, s.pack)
+	m, err := openSounds(betaUsers, login, cert, soundPackBlob)
 	if err != nil {
-		logf("Звук: пак беты не распакован: %v", err)
+		if err != errNoPackKey {
+			logf("Звук: пак беты не открылся: %v", err)
+		}
 		return
 	}
-	_ = os.WriteFile(filepath.Join(s.pack, packMark), []byte(mark), 0o644)
-	logf("Звук: пак беты распакован в %s, файлов %d", s.pack, n)
+	s.mem.Store(&m)
+	logf("Звук: пак беты в памяти, звуков %d; старых файлов убрано %d", len(m), s.dropUnpacked(m))
 }
 
-// unpackSounds открывает пак ключом участника и кладет mp3 в dir.
-func unpackSounds(f *beta.File, login string, cert, blob []byte, dir string) (int, error) {
+// DropBetaPack забывает пак беты (выход из учетной записи).
+func (s *Sounds) DropBetaPack() {
+	s.mem.Store(nil)
+	for _, a := range []string{"zring", "zout", "zfx", "zmsg"} {
+		s.stopMem(a)
+	}
+}
+
+// dropUnpacked удаляет из папки пака mp3, совпадающие с паком беты байт в байт
+func (s *Sounds) dropUnpacked(m map[string][]byte) int {
+	n := 0
+	for name, data := range m {
+		p := filepath.Join(s.pack, name+".mp3")
+		b, err := os.ReadFile(p)
+		if err != nil || sha256.Sum256(b) != sha256.Sum256(data) {
+			continue
+		}
+		if os.Remove(p) == nil {
+			n++
+		}
+	}
+	_ = os.Remove(filepath.Join(s.pack, packMark))
+	return n
+}
+
+// openSounds открывает пак ключом участника: имя (без .mp3) -> mp3
+func openSounds(f *beta.File, login string, cert, blob []byte) (map[string][]byte, error) {
 	k := f.OpenPackKey(login, cert)
 	if k == nil {
-		return 0, errNoPackKey
+		return nil, errNoPackKey
 	}
 	plain, err := beta.OpenPack(k, blob)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	zr, err := zip.NewReader(bytes.NewReader(plain), int64(len(plain)))
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return 0, err
-	}
-	n := 0
+	m := map[string][]byte{}
 	for _, zf := range zr.File {
 		name := strings.TrimSuffix(strings.ToLower(zf.Name), ".mp3")
-		if !soundName.MatchString(name) { // только плоские имена: никаких путей из архива
+		if !soundName.MatchString(name) { // только плоские имена
 			continue
 		}
 		rc, err := zf.Open()
 		if err != nil {
-			return n, err
+			return nil, err
 		}
 		var buf bytes.Buffer
 		_, err = buf.ReadFrom(rc)
 		rc.Close()
 		if err != nil {
-			return n, err
+			return nil, err
 		}
-		if err := writeAtomic(filepath.Join(dir, name+".mp3"), buf.Bytes()); err != nil {
-			return n, err
-		}
-		n++
+		m[name] = buf.Bytes()
 	}
-	return n, nil
+	return m, nil
 }
 
 type packErr string

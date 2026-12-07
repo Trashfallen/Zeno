@@ -203,7 +203,7 @@ func main() {
 	go app.ptt.run()
 	if acc := app.profiles.Current(); acc != nil {
 		app.auto.Start(acc) // друзья найдут нас, даже пока окно спрятано
-		go app.sounds.InstallBetaPack(acc)
+		go app.sounds.LoadBetaPack(acc)
 	}
 
 	// окно создается всегда: в нем живет WebRTC. Из автозапуска - сразу спрятанным в трей

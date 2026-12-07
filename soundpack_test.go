@@ -13,7 +13,7 @@ import (
 	"zeno/internal/beta"
 )
 
-func TestUnpackSounds(t *testing.T) {
+func TestOpenSounds(t *testing.T) {
 	pub, master, _ := ed25519.GenerateKey(rand.Reader)
 	f := &beta.File{Master: base64.RawStdEncoding.EncodeToString(pub)}
 	e, err := beta.Seal(master, "alpha", "pw-alpha-123456")
@@ -38,22 +38,41 @@ func TestUnpackSounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(t.TempDir(), "pack")
-	n, err := unpackSounds(f, "alpha", cert, blob, dir)
-	if err != nil || n != 2 {
-		t.Fatalf("распаковано %d, %v; ждали 2 (connect, ring-a)", n, err)
+	m, err := openSounds(f, "alpha", cert, blob)
+	if err != nil || len(m) != 2 || string(m["ring-a"]) != "Ring-A.MP3" || string(m["connect"]) != "connect.mp3" {
+		t.Fatalf("открыто %v, %v; ждали connect и ring-a", m, err)
 	}
-	ents, _ := os.ReadDir(dir)
-	if len(ents) != 2 {
-		t.Fatalf("в папке %d файлов", len(ents))
-	}
-	if _, err := os.Stat(filepath.Join(dir, "ring-a.mp3")); err != nil {
-		t.Fatal("ring-a.mp3 нет")
-	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), "evil.mp3")); err == nil {
-		t.Fatal("файл из архива вышел за папку пака")
-	}
-	if _, err := unpackSounds(f, "alpha", nil, blob, dir); err == nil {
+	if _, err := openSounds(f, "alpha", nil, blob); err == nil {
 		t.Fatal("без сертификата пак открылся")
+	}
+
+	// пак в памяти: имена видны Sounds, на диске ничего не появляется
+	dir := t.TempDir()
+	s := &Sounds{pack: filepath.Join(dir, "pack"), players: map[string]*memPlayer{}}
+	os.MkdirAll(s.pack, 0o755)
+	// прежняя распаковка: совпадающий файл и метка удаляются, свой звук остается
+	os.WriteFile(filepath.Join(s.pack, "connect.mp3"), m["connect"], 0o644)
+	os.WriteFile(filepath.Join(s.pack, "ring-a.mp3"), []byte("свой звонок"), 0o644)
+	os.WriteFile(filepath.Join(s.pack, packMark), []byte("x"), 0o644)
+	s.mem.Store(&m)
+	if n := s.dropUnpacked(m); n != 1 {
+		t.Fatalf("удалено %d, ждали 1", n)
+	}
+	ents, _ := os.ReadDir(s.pack)
+	if len(ents) != 1 || ents[0].Name() != "ring-a.mp3" {
+		t.Fatalf("в папке пака осталось %v", ents)
+	}
+	if got := s.packFile("connect"); got != memPrefix+"connect" {
+		t.Fatalf("connect: %q", got)
+	}
+	if got := s.packFile("ring-a"); got != filepath.Join(s.pack, "ring-a.mp3") {
+		t.Fatalf("свой файл должен быть важнее пака: %q", got)
+	}
+	if got := s.packFiles("ring-"); len(got) != 2 {
+		t.Fatalf("мелодии: %v", got)
+	}
+	s.DropBetaPack()
+	if s.packFile("connect") != "" {
+		t.Fatal("после выхода звук пака остался")
 	}
 }

@@ -196,11 +196,12 @@ func (s *Server) route(path string, body M) (any, error) {
 			return nil, err
 		}
 		app.auto.Start(acc)
-		go app.sounds.InstallBetaPack(acc)
+		go app.sounds.LoadBetaPack(acc)
 		_ = app.cfg.Set(M{"last_login": str(body, "login")})
 		return s.state(), nil
 	case "logout":
 		app.auto.Stop()
+		app.sounds.DropBetaPack()
 		return nil, app.profiles.Logout()
 	case "settings":
 		if err := app.cfg.Set(body); err != nil {
