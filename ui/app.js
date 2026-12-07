@@ -9,6 +9,8 @@ const MEDIA_DEFAULTS = {
   screenPreset: "1080p60", screenMode: "motion", screenAudio: true, screenAudioScope: "window", captureMode: "native", codec: "h264", camRes: "720p",
   stun: "", turnUrl: "", turnUser: "", turnPass: "", // stun пусто - выбор программы (stun.go)
   sounds: true, notifyMessages: true,
+  volRing: 85, volMessage: 80, volEvents: 80, // громкость звуков, 0-100%
+  theme: "aurora", bgMotion: true, // оформление: палитра и живой фон
   stageHeight: 0, // высота окна звонка, 0 - по умолчанию
   vol: {}, // громкость друзей: { id: { voice, stream, voiceMuted, streamMuted } }, 0-300%
   lanOn: [], // с кем запущен virtualZeno (локальная сеть)
@@ -72,6 +74,29 @@ function applyState(st) {
   S.autostart = st.autostart;
   S.update = st.update;
   sfx.enabled = S.media.sounds;
+  applyLook();
+  applySoundVol();
+}
+
+// ---------- оформление и громкость звуков ----------
+
+const THEMES = [
+  ["aurora", "Аврора", "фиолетовый и бирюза"],
+  ["sunset", "Закат", "коралл и персик"],
+  ["polar", "Полярная", "мята и небо"],
+];
+
+function applyLook() {
+  for (const [k] of THEMES) document.body.classList.toggle("theme-" + k, S.media.theme === k && k !== "aurora");
+  document.body.classList.toggle("still-bg", !S.media.bgMotion);
+}
+
+// громкость: окну (встроенные звуки) и программе (мелодии и пак через MCI)
+let volTimer = null;
+function applySoundVol() {
+  sfx.vol = { ring: S.media.volRing / 100, message: S.media.volMessage / 100, events: S.media.volEvents / 100 };
+  clearTimeout(volTimer);
+  volTimer = setTimeout(() => api("sound/volume", { ring: S.media.volRing, message: S.media.volMessage, events: S.media.volEvents }).catch(() => {}), 120);
 }
 
 async function boot() {
@@ -231,7 +256,8 @@ function renderSide() {
       ? h("div", { class: "dm-sub in-call" }, S.call.state === "active" ? "в звонке" : S.call.state === "reconnecting" ? "переподключение…" : "вызов…")
       : h("div", { class: "dm-sub" }, statusText(st));
     return h("button", {
-      class: "dm" + (S.view === "dm" && S.sel === f.id ? " active" : "") + (n ? " unread" : ""),
+      class: "dm" + (S.view === "dm" && S.sel === f.id ? " active" : "") + (n ? " unread" : "") + (inCall ? " in-call-row" : ""),
+      title: f.nick + " - " + (inCall ? "в звонке" : statusText(st)),
       onclick: () => openDM(f.id),
       oncontextmenu: (e) => userMenu(e, f.id),
     }, avatarWithDot(f, 32, st), h("div", { class: "dm-text" }, h("div", { class: "dm-name" }, f.nick), sub), n ? h("span", { class: "badge" }, n) : null);
@@ -370,6 +396,30 @@ $("#sideAdd").onclick = () => openHome("add");
 $$(".tab").forEach((t) => (t.onclick = () => openHome(t.dataset.tab)));
 $("#homePaste").onclick = () => pasteFromClipboard();
 
+// колонка друзей: полная -> мини-панель -> скрыта -> полная. Кнопка слева
+// в шапке переключает по кругу, выбор запоминается.
+const SIDE_KEY = "zeno.side";
+const SIDE_NEXT = { full: "mini", mini: "hidden", hidden: "full" };
+const SIDE_TITLE = { full: "Свернуть в мини-панель", mini: "Скрыть список друзей", hidden: "Показать список друзей" };
+function applySide(mode) {
+  if (!SIDE_NEXT[mode]) mode = "full";
+  document.body.classList.toggle("side-mini", mode !== "full");
+  document.body.classList.toggle("side-hidden", mode === "hidden");
+  $$(".side-toggle").forEach((b) => {
+    b.innerHTML = icon("sidebar", 20);
+    b.title = SIDE_TITLE[mode];
+    b.dataset.mode = mode;
+  });
+}
+applySide(localStorage.getItem(SIDE_KEY));
+$$(".side-toggle").forEach((b) => (b.onclick = () => {
+  const mode = SIDE_NEXT[b.dataset.mode] || "full";
+  try { localStorage.setItem(SIDE_KEY, mode); } catch (e) { /* не запомним - не страшно */ }
+  applySide(mode);
+}));
+
+
+
 function renderHome() {
   $$(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === S.homeTab));
   const body = $("#homeBody");
@@ -399,23 +449,57 @@ function renderHome() {
       h("button", { class: "btn primary", onclick: () => openHome("add") }, "Добавить друга")));
     return;
   }
-  body.replaceChildren(
-    h("div", { class: "list-title" }, `Все друзья — ${S.friends.length}`),
-    ...S.friends.map((f) => {
-      const st = peerState(f.id);
-      const row = h("div", { class: "friend-row", onclick: () => openDM(f.id) },
-        avatarWithDot(f, 32, st),
-        h("div", { class: "fr-text" },
-          h("div", {}, h("span", { class: "fr-name" }, f.nick), h("span", { class: "fr-login" }, "@" + f.login)),
-          h("div", { class: "fr-status" }, statusText(st))),
-        h("div", { class: "fr-actions" },
-          h("button", { class: "circle-btn", title: "Написать", html: icon("chat", 18), onclick: (e) => { e.stopPropagation(); openDM(f.id); } }),
-          h("button", { class: "circle-btn", title: isConnected(f.id) ? "Позвонить" : "Соединиться", html: icon(isConnected(f.id) ? "phone" : "link", 18),
-            onclick: (e) => { e.stopPropagation(); isConnected(f.id) ? startCall(f.id, false) : openConnect(f.id); } }),
-          h("button", { class: "circle-btn danger", title: "Удалить из друзей", html: icon("x", 18), onclick: (e) => { e.stopPropagation(); removeFriend(f.id); } })));
-      return row;
-    }),
-  );
+  body.replaceChildren(homeHero());
+}
+
+// Главная: выбранный друг крупно по центру, внизу три факта о нем.
+// Друзей несколько - под кнопками их список, клик выбирает, кого показать.
+// Удалить друга - правый клик по нему (userMenu).
+function homeFriend() {
+  let f = S.friends.find((x) => x.id === S.homeFriend);
+  if (!f) f = S.friends.find((x) => isConnected(x.id)) || S.friends[0];
+  S.homeFriend = f.id;
+  return f;
+}
+
+function homeHero() {
+  const f = homeFriend();
+  const st = peerState(f.id);
+  const on = isConnected(f.id);
+  if (!S.loaded.has(f.id)) ensureHistory(f.id).then(() => { if (S.view === "home") renderHome(); });
+  const inCall = S.call && S.call.id === f.id;
+  const stLine = h("div", { class: "hero-st" },
+    h("b", { class: on ? "ok" : "" }, "● " + statusText(st)),
+    inCall ? h("span", {}, "· " + (S.call.state === "active" ? "в звонке" : "вызов…")) : null);
+  const route = inCall && S.route
+    ? [{ lan: "локальная сеть", direct: "напрямую", relay: "через TURN" }[S.route], S.rtt !== null ? S.rtt + " мс" : null].filter(Boolean).join(" · ")
+    : "@" + f.login;
+  const acts = h("div", { class: "hero-acts" },
+    on
+      ? h("button", { class: "btn primary big", disabled: !!S.call, html: icon("phone", 18) + "Позвонить", onclick: () => startCall(f.id, false) })
+      : h("button", { class: "btn primary big", html: icon("link", 18) + "Соединиться", onclick: () => openConnect(f.id) }),
+    on ? h("button", { class: "btn big", disabled: !!S.call, html: icon("video", 18) + "Видеозвонок", onclick: () => startCall(f.id, true) }) : null,
+    h("button", { class: "btn big", html: icon("chat", 18) + "Написать", onclick: () => openDM(f.id) }));
+  const others = S.friends.length > 1 ? h("div", { class: "hero-others" }, ...S.friends.map((x) =>
+    h("button", { class: "hero-chip" + (x.id === f.id ? " on" : ""), title: x.nick, onclick: () => { S.homeFriend = x.id; renderHome(); },
+      oncontextmenu: (e) => userMenu(e, x.id) }, avatarWithDot(x, 28, peerState(x.id)), h("span", {}, x.nick)))) : null;
+  const offNote = !on && S.mailReady ? h("div", { class: "hero-note", html: icon("info", 18) + `<span>${esc(f.nick)} не в сети. Напишите - сообщение дождется его на сервере.</span>` }) : null;
+
+  const msgs = S.msgs.get(f.id) || [];
+  const lastCall = [...msgs].reverse().find((m) => m.from === "system" && m.text.startsWith("Звонок завершен"));
+  const lastMsg = [...msgs].reverse().find((m) => m.from !== "system" && (m.text || m.file));
+  const short = (t) => (t.length > 34 ? t.slice(0, 33) + "…" : t);
+  const when = (ts) => { const d = dayLabel(ts); return (d === "Сегодня" || d === "Вчера" ? d : d.replace(/ \d{4}$/, "")) + ", " + hhmm(ts); };
+  const fact = (title, text) => h("div", {}, h("small", {}, title), h("span", {}, text));
+  const strip = h("div", { class: "hero-strip" },
+    fact("Последний звонок", lastCall ? when(lastCall.ts) + " · " + lastCall.text.replace("Звонок завершен, ", "") : "еще не звонили"),
+    fact("Последнее сообщение", lastMsg ? (lastMsg.from === S.me.id ? "вы: " : "") + "«" + short(lastMsg.text || lastMsg.file.name) + "»" : "переписки пока нет"),
+    fact("Соединение", on ? (inCall && S.route === "relay" ? "через TURN" : "напрямую, без сервера") : S.mailReady ? "сообщения ждут на сервере" : "нет"));
+  return h("div", { class: "hero-wrap" },
+    h("div", { class: "hero" },
+      h("div", { class: "av-ring big" + (on ? "" : " off") }, avatar(f, 124)),
+      h("h2", {}, f.nick), stLine, h("div", { class: "hero-route" }, route), acts, offNote, others),
+    strip);
 }
 
 function myCodeBox() {
@@ -526,41 +610,42 @@ function renderMessages(id, force) {
   const box = $("#messages");
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   const f = fr(id);
-  const out = [h("div", { class: "chat-start" }, avatar(f, 80), h("h3", {}, f.nick),
+  const out = [h("div", { class: "chat-start" }, h("div", { class: "av-ring" }, avatar(f, 80)), h("h3", {}, f.nick),
     h("p", {}, `Это начало вашей переписки с ${f.nick}. Сообщения идут напрямую между вашими ПК и хранятся только у вас двоих.`))];
-  let prev = null;
+  // пузыри: свои справа, друга слева; подряд идущие от одного автора - группа,
+  // время и галочки под последним пузырем группы
+  const list = S.msgs.get(id) || [];
+  const together = (a, b) => a && b && a.from !== "system" && a.from === b.from && b.ts - a.ts <= 7 * 60 * 1000 && dayLabel(a.ts) === dayLabel(b.ts);
   let prevDay = "";
-  for (const m of S.msgs.get(id) || []) {
+  list.forEach((m, i) => {
     const day = dayLabel(m.ts);
     if (day !== prevDay) {
       out.push(h("div", { class: "day" }, day));
       prevDay = day;
-      prev = null;
     }
     if (m.from === "system") {
       out.push(h("div", { class: "msg system" }, h("span", { class: "sys-ico", html: icon("phone", 16) }),
-        h("div", { class: "text" }, m.text + " · " + hhmm(m.ts))));
-      prev = null;
-      continue;
+        h("span", { class: "text" }, m.text), h("span", { class: "when" }, hhmm(m.ts))));
+      return;
     }
-    const first = !prev || prev.from !== m.from || m.ts - prev.ts > 7 * 60 * 1000;
-    const author = m.from === S.me.id ? S.me : f;
-    const el = h("div", { class: "msg" + (first ? " first" : "") });
-    if (first) {
-      el.append(avatar(author, 40), h("div", { class: "meta" }, h("span", { class: "who" }, author.nick),
-        h("span", { class: "when" }, (day === "Сегодня" || day === "Вчера" ? day + " в " : day + " ") + hhmm(m.ts))));
-    } else {
-      el.append(h("span", { class: "side-time" }, hhmm(m.ts)));
-    }
-    if (m.text) el.append(h("div", { class: "text", html: linkify(m.text) }));
-    if (m.file) el.append(fileView(m));
-    if (m.from === S.me.id && m.status) {
-      const title = { delivered: "Доставлено", mail: "Ждет друга на сервере: дойдет, когда он запустит Zeno" }[m.status] || "Отправляется";
-      el.append(h("span", { class: "state " + m.status, title, html: icon(m.status === "delivered" ? "checks" : "check", 16) }));
+    const mine = m.from === S.me.id;
+    const first = !together(list[i - 1], m);
+    const last = !together(m, list[i + 1]);
+    const el = h("div", { class: "msg " + (mine ? "out" : "in") + (first ? " first" : "") + (last ? " last" : "") });
+    const bb = h("div", { class: "bb" + (m.file && !m.text ? " media" : "") + (mine && m.status && m.status !== "delivered" ? " wait-" + m.status : ""), title: hhmm(m.ts) });
+    if (m.text) bb.append(h("div", { class: "text", html: linkify(m.text) }));
+    if (m.file) bb.append(fileView(m));
+    el.append(bb);
+    if (last) {
+      const meta = h("div", { class: "meta" }, h("span", { class: "when" }, hhmm(m.ts)));
+      if (mine && m.status) {
+        const title = { delivered: "Доставлено", mail: "Ждет друга на сервере: дойдет, когда он запустит Zeno" }[m.status] || "Отправляется";
+        meta.append(h("span", { class: "state " + m.status, title, html: icon(m.status === "delivered" ? "checks" : "check", 14) }));
+      }
+      el.append(meta);
     }
     out.push(el);
-    prev = m;
-  }
+  });
   box.replaceChildren(...out);
   if (atBottom || force) box.scrollTop = box.scrollHeight;
 }
@@ -1110,7 +1195,7 @@ function onPeerState(id, st) {
       lanAnnounce(id);
       ygAnnounce(id);
       btAnnounce(id);
-      sfx.play("connect");
+      sound("connect");
       toast(`Соединено с ${f.nick}`, "ok");
       closeConnectModal(id);
       ensureHistory(id);
@@ -1132,7 +1217,10 @@ function onPeerLost(id, why) {
   const inCall = S.call && S.call.id === id && (S.call.state === "active" || S.call.state === "reconnecting");
   if (inCall) callLost();
   else if (S.call && S.call.id === id) endCall("Соединение потеряно");
-  if (f && !inCall) toast(`Соединение с ${f.nick} потеряно, переподключаюсь…`, "err");
+  if (f && !inCall) {
+    toast(`Соединение с ${f.nick} потеряно, переподключаюсь…`, "err");
+    sound("friend-offline");
+  }
   setTimeout(() => autoReconnect(id), 1500);
   renderAll();
 }
@@ -1204,10 +1292,16 @@ async function onPeerMessage(id, m) {
       if (S.call && S.call.id === id && S.call.state === "outgoing") activateCall();
       break;
     case "decline":
-      if (S.call && S.call.id === id) endCall(`${f.nick} отклонил звонок`);
+      if (S.call && S.call.id === id) {
+        endCall(`${f.nick} отклонил звонок`);
+        sound("no-answer");
+      }
       break;
     case "busy":
-      if (S.call && S.call.id === id) endCall(`${f.nick} уже в другом звонке`);
+      if (S.call && S.call.id === id) {
+        endCall(`${f.nick} уже в другом звонке`);
+        sound("no-answer");
+      }
       break;
     case "cancel":
       if (S.call && S.call.id === id && S.call.state === "incoming") endCall("Пропущенный звонок");
@@ -1714,11 +1808,12 @@ function startCall(id, video) {
   if (S.call) return toast("Вы уже в звонке", "err");
   S.call = { id, state: "outgoing", video, started: 0 };
   p.send({ k: "call", video });
-  sfx.ring(false);
+  ringOutgoing(true);
   S.call.timer = setTimeout(() => {
     if (S.call && S.call.id === id && S.call.state === "outgoing") {
       p.send({ k: "cancel" });
       endCall(`${fr(id).nick} не ответил`);
+      sound("no-answer");
     }
   }, 45000);
   if (S.view !== "dm" || S.sel !== id) openDM(id);
@@ -1739,6 +1834,37 @@ function ringIncoming(on) {
   api("ring", { on }).catch(() => { if (on) sfx.ring(true); });
 }
 
+// Свои звуки (пак в папке данных, sounds/pack) играет программа; файла события
+// в паке нет или программа не ответила - встроенный звук окна.
+const PACK_NAMES = { join: "friend-join", leave: "friend-leave", mute: "mic-off", unmute: "mic-on", stream: "stream-start" };
+function sound(name) {
+  if (!S.media.sounds) return;
+  api("sound", { name: PACK_NAMES[name] || name })
+    .then((r) => { if (!r || !r.played) sfx.play(name); })
+    .catch(() => sfx.play(name));
+}
+
+// ringOutgoing - гудки исходящего: из пака (программа), иначе синтезатор окна.
+// outgoingSeq отбрасывает ответ, который пришел после того, как гудки уже выключили.
+let outgoingSeq = 0;
+function ringOutgoing(on) {
+  const seq = ++outgoingSeq;
+  if (!on) {
+    sfx.stopRing();
+    api("sound/outgoing", { on: false }).catch(() => {});
+    return;
+  }
+  api("sound/outgoing", { on: true })
+    .then((r) => {
+      if (seq !== outgoingSeq) {
+        if (r && r.played) api("sound/outgoing", { on: false }).catch(() => {});
+        return;
+      }
+      if (!r || !r.played) sfx.ring(false);
+    })
+    .catch(() => { if (seq === outgoingSeq) sfx.ring(false); });
+}
+
 function onCall(id, m) {
   const p = peerOf(id);
   if (S.call && S.call.id !== id) return p.send({ k: "busy" });
@@ -1752,13 +1878,15 @@ function onCall(id, m) {
   ringIncoming(true);
   api("attention", { show: true }).catch(() => {});
   api("notify", { title: "Входящий звонок", text: f.nick + " звонит вам" }).catch(() => {});
+  const act = (cls, label, ico, size, fn) => h("div", { class: "in-act" },
+    h("button", { class: "in-rnd " + cls, title: label, html: icon(ico, size), onclick: fn }), h("span", {}, label));
   incomingEl = h("div", { class: "incoming" }, h("div", { class: "incoming-card" },
-    avatar(f, 96),
+    h("div", { class: "in-pulse" }, h("div", { class: "av-ring" }, avatar(f, 104))),
     h("h3", {}, f.nick),
-    h("p", {}, m.video ? "Входящий видеозвонок…" : "Входящий звонок…"),
+    h("p", {}, m.video ? "звонит вам · видео" : "звонит вам"),
     h("div", { class: "row" },
-      h("button", { class: "round-btn red", title: "Отклонить", html: icon("hang", 26), onclick: declineCall }),
-      h("button", { class: "round-btn on", title: "Принять", html: icon("phone", 22), onclick: acceptCall }))));
+      act("no", "Сбросить", "hang", 26, declineCall),
+      act("yes", "Принять", m.video ? "video" : "phone", 24, acceptCall))));
   document.body.append(incomingEl);
   renderAll();
 }
@@ -1781,6 +1909,7 @@ function declineCall() {
   const p = peerOf(S.call.id);
   if (p) p.send({ k: "decline" });
   endCall("Звонок отклонен");
+  sound("decline");
 }
 
 function hangup() {
@@ -1796,13 +1925,13 @@ $("#sbHang").onclick = hangup;
 async function activateCall(resumed) {
   const c = S.call;
   clearTimeout(c.timer);
-  sfx.stopRing();
+  ringOutgoing(false);
   ringIncoming(false);
   closeIncoming();
   c.state = "active";
   c.started = Date.now();
   peerLog(c.id, resumed ? "звонок: вошел обратно после перезапуска" : "звонок: начат");
-  sfx.play("join");
+  sound("join");
   const p = peerOf(c.id);
   try {
     const t = await mic.start(S.media);
@@ -1856,6 +1985,7 @@ function callLost() {
     c.state = "reconnecting";
     peerLog(c.id, "звонок: связь прервалась, жду восстановления");
     toast("Связь со звонком прервалась, восстанавливаю…", "err");
+    sound("reconnect");
   }
   // свой захват шел отдельным соединением к другу - после восстановления запустим заново
   if (S.native) {
@@ -1906,7 +2036,7 @@ async function resumeCall() {
   syncPTT();
   if (was === "reconnecting") {
     peerLog(c.id, "звонок: восстановлен");
-    sfx.play("join");
+    sound("join");
     toast("Звонок восстановлен", "ok");
   }
   renderAll();
@@ -1925,7 +2055,7 @@ function endCall(reason) {
   peerLog(c.id, `звонок: завершен (${c.state}${reason ? ", " + reason : ""})`);
   clearCallMark();
   clearTimeout(c.timer);
-  sfx.stopRing();
+  ringOutgoing(false);
   ringIncoming(false);
   closeIncoming();
   const p = peerOf(c.id);
@@ -1936,7 +2066,7 @@ function endCall(reason) {
   if (p && p.mediaReady) for (const slot of SLOTS) p.setTrack(slot, null).catch(() => {});
   detachRemote();
   if (c.state === "active") {
-    sfx.play("leave");
+    sound("leave");
     addSys(c.id, "Звонок завершен, " + duration(Date.now() - c.started));
   } else if (reason) {
     addSys(c.id, reason);
@@ -2007,7 +2137,7 @@ function setMuted(v) {
   if (!v && S.deaf) S.deaf = false;
   mic.setMuted(S.muted || S.deaf);
   applyOutput();
-  sfx.play(v ? "mute" : "unmute");
+  sound(v ? "mute" : "unmute");
   sendState();
   renderUserbar();
   renderStage();
@@ -2017,7 +2147,7 @@ function setDeaf(v) {
   S.deaf = v;
   mic.setMuted(S.muted || S.deaf);
   applyOutput();
-  sfx.play(v ? "mute" : "unmute");
+  sound(v ? "mute" : "unmute");
   sendState();
   renderUserbar();
   renderStage();
@@ -2302,7 +2432,7 @@ async function beginScreen(id, viaBrowser) {
   await applyScreenAudio();
   await tuneScreen();
   api("capturebar", { active: true }).catch(() => {});
-  sfx.play("stream");
+  sound("stream");
   sendState();
   renderAll();
 }
@@ -2730,7 +2860,7 @@ async function lanStart(id) {
   saveMedia();
   lanWant();
   lanAnnounce(id);
-  sfx.play("connect");
+  sound("connect");
   await lanTick();
 }
 
@@ -4052,6 +4182,8 @@ function setMedia(changes, after) {
   Object.assign(S.media, changes);
   saveMedia();
   sfx.enabled = S.media.sounds;
+  if ("volRing" in changes || "volMessage" in changes || "volEvents" in changes) applySoundVol();
+  if ("theme" in changes || "bgMotion" in changes) applyLook();
   if ("output" in changes) sfx.setSink(S.media.output);
   if ("mode" in changes || "pttKey" in changes) syncPTT();
   if (mic.live) {
@@ -4081,6 +4213,8 @@ function openSettings(section) {
     ["voice", "Голос и видео"],
     ["screen", "Трансляция экрана"],
     ["net", "Соединение"],
+    ["look", "Оформление"],
+    ["sounds", "Звуки"],
     ["app", "Приложение"],
   ];
   const content = h("div", { class: "st-content-in" });
@@ -4107,9 +4241,54 @@ function openSettings(section) {
   function show(k) {
     stopTests();
     Object.entries(btns).forEach(([n, b]) => b.classList.toggle("active", n === k));
-    content.replaceChildren(...({ account: secAccount, voice: secVoice, screen: secScreen, net: secNet, app: secApp }[k])());
+    content.replaceChildren(...({ account: secAccount, voice: secVoice, screen: secScreen, net: secNet, look: secLook, sounds: secSounds, app: secApp }[k])());
   }
   show(section);
+}
+
+function secLook() {
+  const cards = h("div", { class: "theme-cards" });
+  const draw = () => cards.replaceChildren(...THEMES.map(([k, name, sub]) =>
+    h("button", { class: "theme-card" + (S.media.theme === k ? " on" : ""), onclick: () => { setMedia({ theme: k }); draw(); } },
+      h("div", { class: "theme-art theme-art-" + k }, h("i"), h("i"), h("i")),
+      h("b", {}, name), h("span", {}, sub))));
+  draw();
+  return [
+    h("h2", {}, "Оформление"),
+    h("h3", {}, "Цветовая гамма"),
+    cards,
+    h("h3", {}, "Фон"),
+    switchRow("Живой фон", "Пятна сияния медленно плавают и дышат. Выключите на слабом ПК - фон станет неподвижным.", S.media.bgMotion, (v) => setMedia({ bgMotion: v })),
+  ];
+}
+
+// secSounds - звуки: общий выключатель, громкость по группам с кнопкой «прослушать», свой пак
+function secSounds() {
+  const testBtn = (title, play) => h("button", { class: "icon-btn snd-test", title, html: icon("play", 18), onclick: play });
+  const row = (title, sub, key, play) => h("div", { class: "row-set" },
+    h("div", { class: "rs-text" }, h("div", { class: "rs-title" }, title), h("div", { class: "rs-sub" }, sub)),
+    rangeRow(0, 100, S.media[key], (v) => (v ? v + "%" : "выкл"), (v) => setMedia({ [key]: v })),
+    testBtn("Прослушать", play));
+  const testRing = () => {
+    if (S.call) return toast("Идет звонок - проверьте мелодию после него");
+    api("ring", { on: true }).catch(() => sfx.ring(true));
+    setTimeout(() => { if (!S.call) { api("ring", { on: false }).catch(() => {}); sfx.stopRing(); } }, 4000);
+  };
+  const testMessage = () => api("sound", { name: "message" }).catch(() => sfx.play("message"));
+  const testEvents = () => {
+    const names = ["connect", "join", "mute", "unmute", "leave", "stream"];
+    sound(names[Math.floor(Math.random() * names.length)]);
+  };
+  return [
+    h("h2", {}, "Звуки"),
+    switchRow("Звуки", "Все звуки Zeno разом: звонок, сообщения, события.", S.media.sounds, (v) => setMedia({ sounds: v })),
+    h("h3", {}, "Громкость"),
+    row("Звонок", "Мелодия входящего и гудки исходящего.", "volRing", testRing),
+    row("Сообщения", "Новое сообщение от друга.", "volMessage", testMessage),
+    row("События", "Друг вошел и вышел, микрофон, соединение, трансляция.", "volEvents", testEvents),
+    h("h3", {}, "Свои звуки"),
+    soundPackRow(),
+  ];
 }
 
 function stopTests() {
@@ -4507,7 +4686,6 @@ function secApp() {
     switchRow("Запускать вместе с Windows", "Zeno стартует свернутым в трей.", S.autostart, async (v) => {
       try { S.autostart = (await api("autostart", { on: v })).autostart; } catch (e) { fail(e); }
     }),
-    switchRow("Звуки", "Звонок, сообщения, подключение.", S.media.sounds, (v) => setMedia({ sounds: v })),
     switchRow("Уведомления о сообщениях", "Когда окно свернуто или открыт другой разговор.", S.media.notifyMessages, (v) => setMedia({ notifyMessages: v })),
     switchRow("Проверять обновления", "При запуске и раз в 6 часов смотреть новую версию на GitHub.", S.settings.check_updates !== false, (v) => {
       S.settings.check_updates = v;
@@ -4525,6 +4703,17 @@ function secApp() {
 // logRow - «Отправить журнал»: zeno.log и журналы падений уходят на сервер
 // разработчика. После падения Zeno отправляет их сам. Нет своего сервера в
 // сборке - строки нет.
+// soundPackRow - свои звуки: папка пака и сколько в ней файлов
+function soundPackRow() {
+  const sub = h("div", { class: "rs-sub" }, "Мелодии звонка ring-*.mp3 (каждый раз случайная), гудки outgoing-*.mp3, звуки событий.");
+  const btn = h("button", { class: "btn small" }, "Открыть папку");
+  btn.onclick = () => api("sound/pack/open").catch(fail);
+  api("sound/pack").then((r) => {
+    if (r.files) sub.textContent = `В паке файлов: ${r.files}. Мелодия звонка каждый раз случайная.`;
+  }).catch(() => {});
+  return h("div", { class: "row-set" }, h("div", { class: "rs-text" }, h("div", { class: "rs-title" }, "Свои звуки"), sub), btn);
+}
+
 function logRow() {
   const row = h("div", { class: "row-set", hidden: true });
   const sub = h("div", { class: "rs-sub" }, "Если что-то сломалось - журнал поможет найти причину. После падения Zeno отправляет его сам.");

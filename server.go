@@ -258,8 +258,25 @@ func (s *Server) route(path string, body M) (any, error) {
 	case "sound":
 		if str(body, "name") == "message" {
 			app.sounds.Message()
+			return M{"played": true}, nil
 		}
+		return M{"played": app.sounds.Play(str(body, "name"))}, nil
+	case "sound/outgoing":
+		on, _ := body["on"].(bool)
+		return M{"played": app.sounds.Outgoing(on)}, nil
+	case "sound/volume":
+		num := func(k string, def int) int {
+			if f, ok := body[k].(float64); ok {
+				return int(f * 10) // окно шлет проценты 0-100
+			}
+			return def
+		}
+		app.sounds.SetVolume(num("ring", 85), num("message", 80), num("events", 80))
 		return nil, nil
+	case "sound/pack":
+		return app.sounds.PackInfo(), nil
+	case "sound/pack/open":
+		return nil, app.sounds.OpenPack()
 	case "fullscreen":
 		on, _ := body["on"].(bool)
 		app.window.SetFullscreen(on)

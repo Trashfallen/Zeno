@@ -6,6 +6,7 @@
 <title>Zeno</title>
 <link rel="icon" type="image/png" sizes="64x64" href="icon-64.png">
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="aurora.css">
 </head>
 <body>
 
@@ -39,7 +40,7 @@
   <aside class="side">
     <div class="side-top"><div class="side-title">Zeno</div><span class="beta-chip">бета</span></div>
     <div class="side-scroll">
-      <button class="side-item" id="navFriends"><span class="si-ico" id="navFriendsIco"></span><span>Друзья</span></button>
+      <button class="side-item" id="navFriends" title="Друзья"><span class="si-ico" id="navFriendsIco"></span><span>Друзья</span></button>
       <div class="side-head"><span>Личные сообщения</span><button class="icon-btn small" id="sideAdd" title="Добавить друга"></button></div>
       <div id="dmList"></div>
     </div>
@@ -75,6 +76,7 @@
     <!-- друзья -->
     <section class="view" id="homeView">
       <header class="head">
+        <button class="icon-btn side-toggle"></button>
         <span class="head-ico" id="homeIco"></span><b>Друзья</b>
         <div class="head-sep"></div>
         <button class="tab" data-tab="all">Все</button>
@@ -88,6 +90,7 @@
     <!-- разговор с другом -->
     <section class="view" id="dmView" hidden>
       <header class="head">
+        <button class="icon-btn side-toggle"></button>
         <div id="dmHeadAvatar"></div>
         <b id="dmName"></b>
         <span class="status-text" id="dmStatus"></span>

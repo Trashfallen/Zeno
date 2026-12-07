@@ -330,6 +330,8 @@ export class Sfx {
     this.ctx = null;
     this.enabled = true;
     this.sink = "default";
+    // громкость 0-1 по группам (ползунки «Звуки»): звонок, сообщение, события
+    this.vol = { ring: 0.85, message: 0.8, events: 0.8 };
     this.ringTimer = null;
   }
 
@@ -345,7 +347,9 @@ export class Sfx {
     if (c.setSinkId) c.setSinkId(this.sink === "default" ? "" : this.sink).catch(() => {});
   }
 
-  tone(freqs, start, dur, vol = 0.12, type = "sine") {
+  tone(freqs, start, dur, vol = 0.12, type = "sine", group = "events") {
+    vol *= this.vol[group] / 0.8; // 80% - прежняя громкость
+    if (vol <= 0) return;
     const c = this._ctx();
     const t0 = c.currentTime + start;
     for (const f of [].concat(freqs)) {
@@ -377,8 +381,9 @@ export class Sfx {
       const src = c.createBufferSource();
       const g = c.createGain();
       src.buffer = buf;
-      g.gain.setValueAtTime(0.8, t);
-      g.gain.setValueAtTime(0.8, t + dur - 0.06);
+      const v = this.vol.message;
+      g.gain.setValueAtTime(v, t);
+      g.gain.setValueAtTime(v, t + dur - 0.06);
       g.gain.linearRampToValueAtTime(0, t + dur);
       src.connect(g).connect(c.destination);
       src.start(t, 0, dur);
@@ -391,7 +396,10 @@ export class Sfx {
   play(name) {
     if (!this.enabled) return;
     switch (name) {
-      case "message": this.playFile("message.mp3", 1.0, () => { this.tone(880, 0, 0.09, 0.07); this.tone(1320, 0.08, 0.12, 0.06); }); break;
+      case "message":
+        if (this.vol.message <= 0) return;
+        this.playFile("message.mp3", 1.0, () => { this.tone(880, 0, 0.09, 0.07, "sine", "message"); this.tone(1320, 0.08, 0.12, 0.06, "sine", "message"); });
+        break;
       case "join": this.tone(523, 0, 0.12); this.tone(784, 0.1, 0.18); break;
       case "leave": this.tone(784, 0, 0.12); this.tone(523, 0.1, 0.2); break;
       case "connect": this.tone([659, 988], 0, 0.18, 0.06); break;
@@ -404,10 +412,11 @@ export class Sfx {
   // ring: входящий звонок (мелодия ring.mp3 по кругу) или гудки исходящего; играет до stopRing
   ring(incoming) {
     this.stopRing();
+    if (this.vol.ring <= 0) return;
     if (incoming) {
       const a = new Audio("ring.mp3");
       a.loop = true;
-      a.volume = 0.8;
+      a.volume = Math.min(1, this.vol.ring);
       if (a.setSinkId && this.sink !== "default") a.setSinkId(this.sink).catch(() => {});
       this.ringAudio = a;
       // мелодия не запустилась (нет файла, нет устройства) - звоним синтезатором
@@ -424,10 +433,10 @@ export class Sfx {
   _ringTones(incoming) {
     const once = () => {
       if (incoming) {
-        this.tone([784, 988], 0, 0.35, 0.1, "triangle");
-        this.tone([784, 988], 0.45, 0.35, 0.1, "triangle");
+        this.tone([784, 988], 0, 0.35, 0.1, "triangle", "ring");
+        this.tone([784, 988], 0.45, 0.35, 0.1, "triangle", "ring");
       } else {
-        this.tone(425, 0, 1.0, 0.06);
+        this.tone(425, 0, 1.0, 0.06, "sine", "ring");
       }
     };
     once();
