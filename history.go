@@ -105,8 +105,16 @@ func (a *Account) LoadHistory(friend string, limit int) []Message {
 		}
 		seen[m.ID] = true
 		out = append(out, m)
+		// в памяти держим только хвост: длинная переписка не раздувает out
+		if limit > 0 && len(out) >= 2*limit {
+			out = append(out[:0:0], out[len(out)-limit:]...)
+		}
 	}
-	if len(out) > limit {
+	if err := sc.Err(); err != nil {
+		// строка длиннее 1 МБ или ошибка диска: дальше файл не прочитан - видно в журнале
+		logf("История %s: прочитана не до конца: %v", friend, err)
+	}
+	if limit > 0 && len(out) > limit {
 		out = out[len(out)-limit:]
 	}
 	return out

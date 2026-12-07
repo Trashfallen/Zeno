@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strconv"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -305,5 +306,23 @@ func TestStunLive(t *testing.T) {
 	t.Logf("%+v", info)
 	if len(info.Servers) == 0 || info.Direct == "" {
 		t.Fatal("ни один STUN не ответил")
+	}
+}
+
+// длинная история с маленьким limit: хвост верный, повтор старого ID не попадает,
+// хотя сам старый ID из хвоста уже выброшен
+func TestHistoryLongTail(t *testing.T) {
+	testBeta(t)
+	ann := testAccount(t, "ann")
+	for i := 0; i < 50; i++ {
+		m := Message{ID: "m" + strconv.Itoa(i), Text: "t" + strconv.Itoa(i)}
+		if err := ann.AppendHistory("friend", m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = ann.AppendHistory("friend", Message{ID: "m1", Text: "повтор"})
+	got := ann.LoadHistory("friend", 3)
+	if len(got) != 3 || got[0].Text != "t47" || got[2].Text != "t49" {
+		t.Fatalf("хвост: %+v", got)
 	}
 }
