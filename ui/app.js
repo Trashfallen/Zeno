@@ -723,15 +723,19 @@ async function sendMail(id, text) {
   api("history/add", { friend: id, msg: m }).catch(fail);
 }
 
+function msgSound() {
+  if (S.media.sounds) api("sound", { name: "message" }).catch(() => sfx.play("message"));
+}
+
 // incomingMsg - новое сообщение от друга: в ленту, счетчик, звук, уведомление
 function incomingMsg(id, msg) {
   const f = fr(id);
   S.typing.delete(id);
   pushMsg(id, msg);
+  msgSound(); // и в открытом чате: переписываясь, друг друга тоже слышим
   const looking = document.hasFocus() && S.view === "dm" && S.sel === id;
   if (!looking) {
     S.unread.set(id, (S.unread.get(id) || 0) + 1);
-    if (S.media.sounds) api("sound", { name: "message" }).catch(() => sfx.play("message"));
     if (S.media.notifyMessages && f) {
       api("notify", { title: f.nick, text: msg.text }).catch(() => {});
       api("attention", { show: false }).catch(() => {});
@@ -877,6 +881,7 @@ async function onFileOffer(id, m) {
   fileRx.set(msg.id, { friend: id, msg, got: 0, pend: [], pendLen: 0, img: showable(msg.file) ? [] : null, chain: Promise.resolve() });
   pushMsg(id, msg);
   p.send({ k: "file-ok", id: msg.id });
+  msgSound();
   const f = fr(id);
   if (!(document.hasFocus() && S.view === "dm" && S.sel === id)) {
     S.unread.set(id, (S.unread.get(id) || 0) + 1);
