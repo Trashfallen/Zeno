@@ -55,12 +55,24 @@ func newLinks() *links {
 	return &links{m: map[string]*link{}, accept: make(chan net.Conn, 16), done: make(chan struct{})}
 }
 
+// testSettings - только для тестов: виртуальная сеть с задержкой и потерями.
+var testSettings func(*webrtc.SettingEngine)
+
 func newAPI() *webrtc.API {
 	se := webrtc.SettingEngine{}
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	se.DetachDataChannels()
 	se.EnableDataChannelBlockWrite(true) // запись ждет, пока друг примет: память не растет
 	se.SetSCTPMaxReceiveBufferSize(8 << 20)
+	// SCTP pion на потерях ведет себя как Reno: при RTT 50 мс и 1% потерь окно
+	// падает до пары пакетов, ~2 Мбит/с. Нижняя граница окна 256 КБ: стенд
+	// LinkSim 2 -> 22 Мбит/с (RTT 100 мс: 1 -> 13), узкий канал 20 Мбит/с не
+	// перегружается (14 Мбит/с, как без нее).
+	se.SetSCTPMinCwnd(256 << 10)
+	se.SetSCTPFastRtxWnd(256 << 10)
+	if testSettings != nil {
+		testSettings(&se)
+	}
 	return webrtc.NewAPI(webrtc.WithSettingEngine(se))
 }
 

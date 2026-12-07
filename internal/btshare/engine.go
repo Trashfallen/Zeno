@@ -50,7 +50,8 @@ type Item struct {
 	store   storage.ClientImplCloser // файлы держит хранилище: закрыть при удалении
 	hashed  int64                    // send: сколько прохешировано
 	err     string
-	lastB   int64 // для скорости
+	direct  []torrent.PeerInfo // прямые адреса друга (redial)
+	lastB   int64              // для скорости
 	lastAt  time.Time
 	speed   float64
 	removed bool
@@ -105,6 +106,9 @@ func New(dir string, logf func(string, ...any)) *Engine {
 	return e
 }
 
+// testClientConfig - только для тестов.
+var testClientConfig func(*torrent.ClientConfig)
+
 // start запускает движок при первой передаче.
 func (e *Engine) start() error {
 	e.mu.Lock()
@@ -132,6 +136,9 @@ func (e *Engine) start() error {
 	c.DisableWebseeds = true
 	c.NoDefaultPortForwarding = true // без UPnP: роутер не трогаем, есть путь через Zeno
 	c.Logger = alog.Default.WithFilterLevel(alog.Critical)
+	if testClientConfig != nil {
+		testClientConfig(c)
+	}
 	cl, err := torrent.NewClient(c)
 	if err != nil {
 		pc.Close()
@@ -141,8 +148,59 @@ func (e *Engine) start() error {
 	cl.AddListener(e.links)
 	e.cl, e.pc = cl, pc
 	e.logf("Передача: движок запущен, порт %d", cl.LocalPort())
+	go e.redial(cl)
 	return nil
 }
+
+// redial: движок забывает адрес, до которого не дозвонился, и не набирает
+// заново оборвавшееся соединение. А соединение с другом через Zeno обычно
+// поднимается уже после «Принять» и рвется при смене сети (ICE restart,
+// сброс conntrack на роутере) - без этого загрузка вставала до перезапуска
+// Zeno. Пока качаем и с другом нет ни одного соединения - подаем его адреса
+// заново. Набирает только качающий: отдающему без него делать нечего.
+func (e *Engine) redial(cl *torrent.Client) {
+	tk := time.NewTicker(redialEvery)
+	defer tk.Stop()
+	for range tk.C {
+		type job struct {
+			t     *torrent.Torrent
+			peers []torrent.PeerInfo
+		}
+		var jobs []job
+		e.mu.Lock()
+		if e.cl != cl {
+			e.mu.Unlock()
+			return
+		}
+		for _, it := range e.items {
+			if it.t == nil || it.Role != "get" {
+				continue
+			}
+			peers := append([]torrent.PeerInfo(nil), it.direct...)
+			if e.links.state(it.Friend) == "connected" {
+				peers = append(peers, torrent.PeerInfo{Addr: zAddr(it.Friend), Trusted: true})
+			}
+			if len(peers) > 0 {
+				jobs = append(jobs, job{it.t, peers})
+			}
+		}
+		e.mu.Unlock()
+		for _, j := range jobs {
+			select {
+			case <-j.t.GotInfo():
+				if j.t.BytesMissing() == 0 {
+					continue
+				}
+			default:
+			}
+			if len(j.t.PeerConns()) == 0 {
+				j.t.AddPeers(j.peers)
+			}
+		}
+	}
+}
+
+var redialEvery = 3 * time.Second // переменная для тестов
 
 func (e *Engine) saveLocked() {
 	list := make([]*Item, 0, len(e.items))
@@ -416,6 +474,11 @@ func (e *Engine) AddPeers(ih string, addrs []string) {
 		if ap, err := net.ResolveTCPAddr("tcp4", a); err == nil && ap.IP != nil {
 			peers = append(peers, torrent.PeerInfo{Addr: ipPortAddr{ap.IP, ap.Port}, Trusted: true})
 		}
+	}
+	if len(peers) > 0 {
+		e.mu.Lock()
+		it.direct = peers
+		e.mu.Unlock()
 	}
 	it.t.AddPeers(peers)
 }
