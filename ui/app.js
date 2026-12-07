@@ -1236,6 +1236,7 @@ async function onPeerMessage(id, m) {
       if (S.nsWait && typeof m.sdp === "string") S.nsWait(m.sdp);
       break;
     case "nscreen-stop":
+      if (S.nsIn) peerLog(id, "трансляция друга: друг остановил свой захват");
       closeNativeIn();
       renderStage();
       break;
@@ -2279,7 +2280,11 @@ async function beginScreen(id, viaBrowser) {
   S.screen = stream;
   S.screenOwn = own;
   const v = stream.getVideoTracks()[0];
-  v.onended = () => stopScreen();
+  // браузерный захват: дорожка кончилась - пользователь остановил его в Windows/Chromium
+  // или окно закрыли. Своя дорожка снимков - только превью у себя: если она кончилась,
+  // картинку другу все равно шлет программа, трансляцию не останавливаем
+  if (own) v.onended = () => screenLog("дорожка снимков превью закончилась, трансляция идет дальше");
+  else v.onended = () => stopScreen(false, "браузерный захват закончился");
   const p = peerOf(S.call.id);
   S.native = false;
   S.nativeId = wantNative ? id : null;
@@ -3289,9 +3294,15 @@ async function nativeTick() {
   if (!S.native) return;
   const r = await api("nscreen/stats").catch(() => null);
   if (!r || !S.native) return;
-  if (!r.active || (r.ended && r.gone)) {
+  if (r.ended && r.gone) {
     toast("Источник трансляции закрылся", "err");
-    stopScreen();
+    stopScreen(false, "источник закрылся: " + (r.reason || "?"));
+    return;
+  }
+  if (!r.active) {
+    // программа захват не ведет, а страница считает, что ведет: поднимаем заново,
+    // а не выключаем трансляцию целиком
+    restartNative("захват в программе не найден");
     return;
   }
   const state = r.stats && r.stats.state;
@@ -3379,8 +3390,29 @@ async function tuneScreen(keepStep) {
   if (S.screen.getAudioTracks().length && S.media.screenAudio) await p.tuneSender("sys", { maxBitrate: 128000 });
 }
 
-function stopScreen(silent) {
+// screenLog - событие своей трансляции в журнал программы
+function screenLog(text) {
+  if (S.call) peerLog(S.call.id, "трансляция: " + text);
+}
+
+// how - какую кнопку и чем нажали: мышью или клавиатурой (пробел/Enter на кнопке в
+// фокусе); клик сразу после перехода в окно Zeno (из игры) тоже отмечаем
+let focusAt = 0;
+window.addEventListener("focus", () => { focusAt = performance.now(); });
+const how = (e) => {
+  if (!e) return "";
+  const id = e.currentTarget && e.currentTarget.id ? " " + e.currentTarget.id : "";
+  if (!e.isTrusted) return id + ", не пользователем";
+  if (e.detail === 0) return id + ", клавиатурой";
+  const since = performance.now() - focusAt;
+  return id + ", мышью" + (since < 1500 ? `, через ${Math.round(since)} мс после перехода в окно` : "");
+};
+
+// stopScreen(silent, why): why - причина для журнала (без нее остановку не пишем:
+// так зовут только при завершении звонка и при смене источника)
+function stopScreen(silent, why) {
   if (!S.screen) return;
+  if (why) screenLog("остановлена (" + why + ")");
   closeLocalPreview(true);
   stopNative();
   if (S.screenOwn) S.screenOwn.stop();
@@ -3401,7 +3433,7 @@ function stopScreen(silent) {
 }
 
 const toggleCam = () => (S.cam ? stopCam() : startCam().catch(fail));
-const toggleScreen = () => (S.screen ? stopScreen() : startScreen().catch(fail));
+const toggleScreen = (e) => (S.screen ? stopScreen(false, "кнопка" + how(e)) : startScreen().catch(fail));
 $("#vpCam").onclick = toggleCam;
 $("#sbCam").onclick = toggleCam;
 $("#vpScreen").onclick = toggleScreen;
@@ -3740,7 +3772,7 @@ function screenMenu(e, who) {
       menuItem("Плавность (игры)", S.media.screenMode === "motion", () => setMedia({ screenMode: "motion" }, tuneScreen)),
       menuItem("Четкость (текст)", S.media.screenMode === "detail", () => setMedia({ screenMode: "detail" }, tuneScreen)),
       h("div", { class: "menu-sep" }),
-      menuItem("Остановить трансляцию", false, () => stopScreen(), "danger"));
+      menuItem("Остановить трансляцию", false, () => stopScreen(false, "меню"), "danger"));
   }
   openMenuAt(e.clientX, e.clientY, items);
 }
