@@ -66,7 +66,8 @@ func main() {
 	if err := os.MkdirAll(*logsDir, 0o750); err != nil {
 		log.Fatal(err)
 	}
-	stats.since.Store(time.Now().Unix())
+	loadStats()
+	go statsSaver()
 	mail.load(*dataDir)
 	h := newHub()
 	go h.sweep()

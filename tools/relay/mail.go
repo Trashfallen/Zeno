@@ -14,9 +14,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -86,14 +88,22 @@ func (m *mailStore) changed() {
 func (m *mailStore) saver() {
 	for range m.dirty {
 		time.Sleep(mailSaveDelay) // пачку изменений пишем одним файлом
-		m.mu.Lock()
-		b, err := json.Marshal(m.boxes)
-		m.mu.Unlock()
-		if err == nil {
-			tmp := m.path + ".tmp"
-			if os.WriteFile(tmp, b, 0o600) == nil {
-				_ = os.Rename(tmp, m.path)
-			}
+		m.saveNow()
+	}
+}
+
+// saveNow пишет ящики на диск сразу (и при остановке службы)
+func (m *mailStore) saveNow() {
+	if m.path == "" {
+		return
+	}
+	m.mu.Lock()
+	b, err := json.Marshal(m.boxes)
+	m.mu.Unlock()
+	if err == nil {
+		tmp := m.path + ".tmp"
+		if os.WriteFile(tmp, b, 0o600) == nil {
+			_ = os.Rename(tmp, m.path)
 		}
 	}
 }
@@ -203,7 +213,70 @@ func serveStats(w http.ResponseWriter, r *http.Request) {
 		}
 		stats.connsPeak.Store(stats.conns.Load())
 		stats.since.Store(time.Now().Unix())
+		saveStats()
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(out)
+}
+
+// ---------- счетчики на диске ----------
+// Сервер перезагружается каждую ночь: без файла утренний отчет видел только
+// время после перезагрузки (с 04:00), и сутки общения выглядели нулями.
+
+type savedStats struct {
+	Since                                          int64
+	Peak, Msgs, MailPut, MailDelivered, Logs, Deny int64
+	Limited                                        int64
+}
+
+func statsPath() string { return filepath.Join(*dataDir, "stats.json") }
+
+func loadStats() {
+	stats.since.Store(time.Now().Unix())
+	b, err := os.ReadFile(statsPath())
+	if err != nil {
+		return
+	}
+	var s savedStats
+	if json.Unmarshal(b, &s) != nil {
+		return
+	}
+	if s.Since > 0 {
+		stats.since.Store(s.Since)
+	}
+	stats.connsPeak.Store(s.Peak)
+	stats.msgs.Store(s.Msgs)
+	stats.mailPut.Store(s.MailPut)
+	stats.mailDelivered.Store(s.MailDelivered)
+	stats.logs.Store(s.Logs)
+	stats.denied.Store(s.Deny)
+	stats.limited.Store(s.Limited)
+}
+
+func saveStats() {
+	s := savedStats{Since: stats.since.Load(), Peak: stats.connsPeak.Load(), Msgs: stats.msgs.Load(),
+		MailPut: stats.mailPut.Load(), MailDelivered: stats.mailDelivered.Load(), Logs: stats.logs.Load(),
+		Deny: stats.denied.Load(), Limited: stats.limited.Load()}
+	b, _ := json.Marshal(s)
+	tmp := statsPath() + ".tmp"
+	if os.WriteFile(tmp, b, 0o600) == nil {
+		_ = os.Rename(tmp, statsPath())
+	}
+}
+
+// statsSaver пишет счетчики раз в минуту и при остановке службы (SIGTERM)
+func statsSaver() {
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM, os.Interrupt)
+	t := time.NewTicker(time.Minute)
+	for {
+		select {
+		case <-t.C:
+			saveStats()
+		case <-sig:
+			saveStats()
+			mail.saveNow()
+			os.Exit(0)
+		}
+	}
 }
