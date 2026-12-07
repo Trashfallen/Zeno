@@ -189,7 +189,10 @@ func main() {
 	}
 	writeInstance(paths, app.server.Port(), app.server.token)
 	if exe := exePath(); appVersion != "dev" && exe != "" && os.Getenv("ZENO_HOME") == "" {
-		go ensureStartMenu(exe)
+		go func() {
+			ensureStartMenu(exe)
+			refreshIconsIfChanged(exe, paths.Data)
+		}()
 	}
 	app.updater.startBackground(func() bool { return app.cfg.Bool("check_updates") }, func() {
 		if app.cfg.Bool("update_on_start") {

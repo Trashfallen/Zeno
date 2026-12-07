@@ -4,7 +4,9 @@ package main
 // Все пишется в профиль пользователя, права администратора не нужны.
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -312,4 +314,45 @@ func saveSnapshot(dataURL string) (string, error) {
 	_ = cmd.Start()
 	go cmd.Wait()
 	return path, nil
+}
+
+// ---------- новый значок после обновления ----------
+// Ярлыки указывают на значок внутри exe, а exe обновляется на месте: Windows
+// показывает старую картинку из своего кэша. Когда значок в программе новый
+// (отпечаток не совпал с icon.stamp), ярлыки пересоздаются и проводнику
+// сообщается, что значки поменялись.
+
+var procSHChangeNotify = windows.NewLazySystemDLL("shell32.dll").NewProc("SHChangeNotify")
+
+const (
+	shcneUpdateItem   = 0x00002000
+	shcneAssocChanged = 0x08000000
+	shcnfPathW        = 0x0005
+	shcnfIDList       = 0x0000
+	shcnfFlushNoWait  = 0x3000
+)
+
+func refreshIconsIfChanged(exe, dataDir string) {
+	sum := sha256.Sum256(trayIcon)
+	stamp := hex.EncodeToString(sum[:8])
+	path := filepath.Join(dataDir, "icon.stamp")
+	if b, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(b)) == stamp {
+		return
+	}
+	for _, lnk := range []string{desktopShortcut(), startMenuShortcut()} {
+		if lnk != "" && fileExists(lnk) {
+			_ = createShortcut(lnk, exe)
+		}
+	}
+	for _, p := range []string{exe, desktopShortcut(), startMenuShortcut()} {
+		if p == "" {
+			continue
+		}
+		if u, err := windows.UTF16PtrFromString(p); err == nil {
+			procSHChangeNotify.Call(shcneUpdateItem, shcnfPathW|shcnfFlushNoWait, uintptr(unsafe.Pointer(u)), 0)
+		}
+	}
+	procSHChangeNotify.Call(shcneAssocChanged, shcnfIDList|shcnfFlushNoWait, 0, 0)
+	_ = os.WriteFile(path, []byte(stamp), 0o644)
+	logf("Значок: новый, ярлыки обновлены")
 }
