@@ -36,6 +36,8 @@ const S = {
 };
 
 const mic = new Mic();
+const inputLost = () => toast("Микрофон недоступен. Проверьте устройство в настройках голоса", "err");
+mic.addEventListener("inputlost", inputLost);
 const sfx = new Sfx();
 const remoteLevel = new LevelWatcher();
 const pbVoice = new Playback($("#aVoice"));
@@ -4191,7 +4193,7 @@ function setMedia(changes, after) {
   if ("theme" in changes || "bgMotion" in changes) applyLook();
   if ("output" in changes) sfx.setSink(S.media.output);
   if ("mode" in changes || "pttKey" in changes) syncPTT();
-  if (mic.live) {
+  if (mic.track) {
     if (Mic.captureKey(S.media) !== before) restartMic().catch(fail);
     else mic.apply(S.media);
   }
@@ -4415,6 +4417,7 @@ function secVoice() {
   async function startTest() {
     if (testMic) { testMic.stop(); }
     testMic = new Mic();
+    testMic.addEventListener("inputlost", inputLost);
     testMic.addEventListener("level", onLevel);
     testMic.addEventListener("ns", () => syncNS());
     const t = await testMic.start(S.media);
@@ -4428,7 +4431,7 @@ function secVoice() {
     testBtn.textContent = "Остановить проверку";
   }
   testBtn.onclick = async () => {
-    if (mic.live) return toast("Вы в звонке - индикатор показывает ваш микрофон", "");
+    if (mic.track) return toast("Вы в звонке - индикатор показывает ваш микрофон", "");
     if (testMic) {
       stopTests();
       testBtn.textContent = "Проверить микрофон";

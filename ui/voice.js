@@ -73,7 +73,65 @@ export class Mic extends EventTarget {
     this.cfgKey = "";
   }
 
-  get live() { return !!this.track && this.track.readyState === "live"; }
+  get live() {
+    return this.track?.readyState === "live" && this.raw?.getAudioTracks()[0]?.readyState === "live";
+  }
+
+  // Меняем только источник. Дорожка WebRTC, фильтры, mute и PTT остаются на месте.
+  _watchInput(audio) {
+    const devices = navigator.mediaDevices;
+    const ctx = this.ctx;
+    let timer, pending = false, attempts = 0;
+    const input = () => this.raw?.getAudioTracks()[0];
+    const lost = () => input()?.readyState !== "live" || input().muted;
+    const schedule = (delay) => {
+      if (this.ctx !== ctx || pending || !lost()) return;
+      clearTimeout(timer);
+      timer = setTimeout(recover, delay);
+    };
+    const changed = () => schedule(350);
+    const watch = (track) => {
+      track.onended = changed;
+      track.onmute = () => schedule(2000);
+      track.onunmute = () => { attempts = 0; clearTimeout(timer); };
+    };
+    const recover = async () => {
+      if (this.ctx !== ctx || !lost()) return;
+      pending = true;
+      let stream;
+      try {
+        stream = await devices.getUserMedia({ audio });
+        if (this.ctx !== ctx || !lost()) return;
+        const track = stream.getAudioTracks()[0];
+        if (!track || track.readyState !== "live" || track.muted) throw new Error("Нет сигнала микрофона");
+        const source = ctx.createMediaStreamSource(stream);
+        source.connect(this.gain);
+        this.source.disconnect();
+        this.raw.getTracks().forEach((t) => t.stop());
+        this.raw = stream;
+        stream = null;
+        this.source = source;
+        watch(track);
+        attempts = 0;
+        if (ctx.state !== "running") ctx.resume().catch(() => {});
+      } catch (e) {
+        if (this.ctx !== ctx || !lost()) return;
+        pending = false;
+        if (++attempts < 5 && e.name !== "NotAllowedError") schedule(500 * 2 ** attempts);
+        else this.dispatchEvent(new Event("inputlost"));
+      } finally {
+        stream?.getTracks().forEach((t) => t.stop());
+        pending = false;
+      }
+    };
+    watch(input());
+    devices.addEventListener("devicechange", changed);
+    this.unwatch = () => {
+      clearTimeout(timer);
+      devices.removeEventListener("devicechange", changed);
+    };
+    if (lost()) schedule(2000);
+  }
 
   // transmitting - сейчас звук реально уходит (не выключен, PTT нажат)
   get transmitting() { return !this.muted && (!this.ptt || this.pttDown); }
@@ -85,6 +143,16 @@ export class Mic extends EventTarget {
 
   async start(cfg) {
     this.stop();
+    const token = this.token = {};
+    try {
+      return await this._start(cfg, token);
+    } catch (e) {
+      if (this.token === token) this.stop();
+      throw e;
+    }
+  }
+
+  async _start(cfg, token) {
     // при RNNoise стандартный шумодав выключен: два шумодава подряд портят голос
     const standard = cfg.nsMode === "standard";
     const audio = { echoCancellation: cfg.ec, noiseSuppression: standard, autoGainControl: cfg.agc, channelCount: 1, sampleRate: 48000 };
@@ -96,16 +164,24 @@ export class Mic extends EventTarget {
       if (bc) audio.deviceId = { exact: bc.deviceId };
       else this.nvidiaMissing = true;
     }
+    let stream;
     try {
-      this.raw = await navigator.mediaDevices.getUserMedia({ audio });
+      stream = await navigator.mediaDevices.getUserMedia({ audio });
     } catch (e) {
-      if (!audio.deviceId) throw e;
+      if (this.token !== token || !audio.deviceId || e.name === "NotAllowedError") throw e;
       delete audio.deviceId; // выбранного микрофона нет - берем системный
-      this.raw = await navigator.mediaDevices.getUserMedia({ audio });
+      stream = await navigator.mediaDevices.getUserMedia({ audio });
     }
-    this.ctx = new AudioContext({ latencyHint: "interactive", sampleRate: 48000 });
+    if (this.token !== token) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw new DOMException("Захват отменен", "AbortError");
+    }
+    this.raw = stream;
+    // Расчет без воспроизведения не должен открывать второй выход гарнитуры.
+    this.ctx = new AudioContext({ latencyHint: "interactive", sampleRate: 48000, sinkId: { type: "none" } });
     await this.ctx.audioWorklet.addModule("voice-worklet.js");
-    const src = this.ctx.createMediaStreamSource(this.raw);
+    if (this.token !== token) throw new DOMException("Захват отменен", "AbortError");
+    this.source = this.ctx.createMediaStreamSource(this.raw);
     this.gain = this.ctx.createGain();
     this.gate = new AudioWorkletNode(this.ctx, "zeno-voice", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
     this.out = this.ctx.createGain();
@@ -115,7 +191,9 @@ export class Mic extends EventTarget {
     this.dfnError = "";
     if (cfg.nsMode === "dfn") await this._startDFN(cfg);
     if (cfg.nsMode === "dpdf") await this._startDPDF(cfg);
-    src.connect(this.gain);
+    if (this.token !== token) throw new DOMException("Захват отменен", "AbortError");
+    this.source.connect(this.gain);
+    this._watchInput(audio);
     (this.dfn ? this.gain.connect(this.dfn) : this.gain).connect(this.gate).connect(this.out).connect(this.dest);
     this.gate.port.onmessage = (e) => {
       if (e.data.ready) return;
@@ -134,6 +212,7 @@ export class Mic extends EventTarget {
     this.cfgKey = Mic.captureKey(cfg);
     this.apply(cfg);
     if (this.ctx.state !== "running") await this.ctx.resume().catch(() => {});
+    if (this.token !== token) throw new DOMException("Захват отменен", "AbortError");
     this.dispatchEvent(new Event("ns")); // настройки показывают, что вышло с шумодавом
     return this.track;
   }
@@ -144,6 +223,7 @@ export class Mic extends EventTarget {
     try {
       const a = await loadDFN();
       await ctx.audioWorklet.addModule("df-worklet.js");
+      if (this.ctx !== ctx) return;
       this.dfn = new AudioWorkletNode(ctx, "zeno-dfn", {
         numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
         processorOptions: { wasmModule: a.wasmModule, modelBytes: a.modelBytes, level: cfg.dfnLevel },
@@ -156,6 +236,7 @@ export class Mic extends EventTarget {
         this.dispatchEvent(new Event("ns"));
       };
     } catch (e) {
+      if (this.ctx !== ctx) return;
       console.warn("DeepFilterNet не загрузился:", e);
       this.dfnError = String(e);
       this.dfn = null;
@@ -169,6 +250,7 @@ export class Mic extends EventTarget {
     const ctx = this.ctx;
     try {
       await ctx.audioWorklet.addModule("dpdf-worklet.js");
+      if (this.ctx !== ctx) return;
       const w = new Worker("dpdf-worker.js", { type: "module" });
       this.dpdfWorker = w;
       const ch = new MessageChannel();
@@ -178,6 +260,7 @@ export class Mic extends EventTarget {
         w.onerror = (e) => { clearTimeout(t); res({ error: e.message || "ошибка потока" }); };
         w.postMessage({ port: ch.port2, level: cfg.dfnLevel }, [ch.port2]);
       });
+      if (this.ctx !== ctx) return;
       if (ready.error) throw new Error(ready.error);
       w.onmessage = (e) => {
         if (!e.data.error) return;
@@ -190,6 +273,7 @@ export class Mic extends EventTarget {
       this.dfn = new AudioWorkletNode(ctx, "zeno-dpdf", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
       this.dfn.port.postMessage({ port: ch.port1 }, [ch.port1]);
     } catch (e) {
+      if (this.ctx !== ctx) return;
       console.warn("DPDFNet не запустился:", e);
       this.dfnError = String(e.message || e);
       if (this.dpdfWorker) this.dpdfWorker.terminate();
@@ -225,6 +309,9 @@ export class Mic extends EventTarget {
   }
 
   stop() {
+    this.token = null;
+    this.unwatch?.();
+    this.unwatch = this.source = null;
     if (this.raw) this.raw.getTracks().forEach((t) => t.stop());
     if (this.track) this.track.stop();
     if (this.ctx) this.ctx.close().catch(() => {});
@@ -301,7 +388,7 @@ export class LevelWatcher {
   attach(track) {
     this.detach();
     if (!track) return;
-    this.ctx = new AudioContext();
+    this.ctx = new AudioContext({ sinkId: { type: "none" } });
     const src = this.ctx.createMediaStreamSource(new MediaStream([track]));
     this.an = this.ctx.createAnalyser();
     this.an.fftSize = 512;
@@ -336,15 +423,22 @@ export class Sfx {
   }
 
   _ctx() {
-    if (!this.ctx) this.ctx = new AudioContext();
+    if (!this.ctx) {
+      try {
+        this.ctx = new AudioContext({ sinkId: this.sink === "default" ? "" : this.sink });
+      } catch {
+        this.ctx = new AudioContext();
+      }
+    }
     if (this.ctx.state !== "running") this.ctx.resume().catch(() => {});
     return this.ctx;
   }
 
   setSink(id) {
     this.sink = id || "default";
-    const c = this._ctx();
-    if (c.setSinkId) c.setSinkId(this.sink === "default" ? "" : this.sink).catch(() => {});
+    // При входе только запоминаем выбор. Устройство понадобится с первым звуком.
+    const c = this.ctx;
+    if (c?.setSinkId) c.setSinkId(this.sink === "default" ? "" : this.sink).catch(() => {});
   }
 
   tone(freqs, start, dur, vol = 0.12, type = "sine", group = "events") {
